@@ -1,5 +1,6 @@
 /* ==========================================================================
-   Колко струва — UI слой (рендериране, събития, теми, графики).
+   Колко струва — UI слой (рендериране, събития, теми, графики, избор на
+   конкретни продукти и магазини, готови кошници и пояснения при сравнение).
    Зависи от js/demo-data.js и js/core.js (window.SB).
    ========================================================================== */
 (() => {
@@ -20,17 +21,22 @@
     pct0,
     plural,
     mapLimit,
+    makeItemKey,
+    isSpecificItem,
     displayChain,
     chainColor,
     smartShortName,
+    resolveTemplateItemsWithCheapest,
     MAX_BUDGET,
     saveState,
     cleanBudget,
     cleanItems,
+    clearCityProductsCache,
     connect,
     sanitizeState,
     normResult,
     Data,
+    getCityProducts,
     getHistory,
     hasPromo,
     deriveView,
@@ -65,6 +71,7 @@
 
   const catalog = {
     rows: [],
+    byProductKey: new Map(),
     categoryIndex: [],
     loading: false,
     loaded: false,
@@ -81,6 +88,22 @@
   };
   const CATALOG_DEFAULT_OFFERS = 3;
   const CATALOG_DEFAULT_STORES = 5;
+
+  const picker = {
+    categoryId: null,
+    replaceItemKey: null,
+    products: [],
+    loading: false,
+    error: false,
+    query: "",
+    chain: "all",
+    sort: "price-asc",
+    requestId: 0,
+  };
+
+  let addComboRef = null;
+  let cityProductsWarming = false;
+  let templateLoading = false;
   let booted = false;
 
   /* ───────────────────────── icons ───────────────────────── */
@@ -118,6 +141,8 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
     "list-check": '<path d="m3 6 2 2 4-4M3 14l2 2 4-4M13 7h8M13 15h8"/>',
     bars: '<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>',
+    sliders:
+      '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
   };
   const icon = (name, size = 18) =>
     `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
@@ -148,6 +173,31 @@
     (rt.settlementByCode.get(state.ekatte_code) || {}).name ||
     state.ekatte_code;
   const countLabel = (n, one, many) => `${n} ${plural(n, one, many)}`;
+
+  const findBasketItem = (itemKey) =>
+    state.items.find((i) => i.item_key === itemKey) || null;
+  const basketItemTitle = (it) =>
+    it && isSpecificItem(it) && it.product_name
+      ? it.product_name
+      : catName(it ? it.category_id : 0);
+
+  const productEffectivePrice = (p) => {
+    const reg = Number(p && p.regular_price) || 0;
+    const promo =
+      p && p.promo_price != null && Number(p.promo_price) < reg
+        ? Number(p.promo_price)
+        : null;
+    if (state.include_promos && promo != null) return promo;
+    return reg;
+  };
+
+  const tableMapForItem = (v, itemKey, catId) => {
+    if (!v || !v.table) return null;
+    if (itemKey && v.table.has(itemKey)) return v.table.get(itemKey);
+    if (catId != null && v.table.has(`c:${catId}`))
+      return v.table.get(`c:${catId}`);
+    return null;
+  };
 
   /* ───────────────────────── 6 теми + размер на шрифта (А+) ───────────────────────── */
   const THEME_KEY = "grocery-tracker-theme";
@@ -385,7 +435,14 @@
   }
 
   /* ───────────────────────── Floating combobox (never clipped by scroll) ───────────────────────── */
-  function createCombo({ input, list, getOptions, onPick, keepOpen = false }) {
+  function createCombo({
+    input,
+    list,
+    getOptions,
+    onPick,
+    onFocus,
+    keepOpen = false,
+  }) {
     let opts = [];
     let active = -1;
     let open = false;
@@ -400,7 +457,7 @@
       const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
       const maxH = Math.max(
         140,
-        Math.min(300, openUp ? spaceAbove : spaceBelow),
+        Math.min(320, openUp ? spaceAbove : spaceBelow),
       );
       list.style.left = `${Math.max(8, Math.min(r.left, vw - r.width - 8))}px`;
       list.style.width = `${Math.min(r.width, vw - 16)}px`;
@@ -458,6 +515,7 @@
     input.addEventListener("input", refreshCombo);
     input.addEventListener("focus", () => {
       if (input.select) input.select();
+      if (onFocus) onFocus();
       refreshCombo();
     });
     input.addEventListener("keydown", (e) => {
@@ -499,7 +557,32 @@
     window.addEventListener("resize", place, { passive: true });
     window.addEventListener("scroll", place, { passive: true, capture: true });
     input.addEventListener("blur", () => setTimeout(() => setOpen(false), 120));
-    return { close: () => setOpen(false), refresh: refreshCombo };
+    return {
+      close: () => setOpen(false),
+      refresh: refreshCombo,
+      isOpen: () => open,
+    };
+  }
+
+  function warmCityProductsForSearch() {
+    if (catalog.loaded || catalog.loading || cityProductsWarming) return;
+    cityProductsWarming = true;
+    const city = state.ekatte_code;
+    getCityProducts(city)
+      .then((rows) => {
+        cityProductsWarming = false;
+        if (city !== state.ekatte_code) return;
+        if (!catalog.loaded) {
+          populateCatalogFromRows(rows);
+          renderBasket();
+        }
+        if (addComboRef && addComboRef.isOpen()) {
+          addComboRef.refresh();
+        }
+      })
+      .catch(() => {
+        cityProductsWarming = false;
+      });
   }
 
   function cityOptions(q) {
@@ -526,25 +609,60 @@
 
   function categoryOptions(q) {
     const tokens = norm(q).split(/\s+/).filter(Boolean);
-    const inBasket = new Map(state.items.map((i) => [i.category_id, i.qty]));
-    let list = rt.meta.categories;
+    const inBasket = new Map(state.items.map((i) => [i.item_key, i.qty]));
+    let catList = rt.meta.categories;
     if (tokens.length) {
-      list = list.filter((c) => {
+      catList = catList.filter((c) => {
         const hay = norm(`${c.name} ${c.group}`);
         return tokens.every((t) => hay.includes(t));
       });
-      list.sort(
+      catList.sort(
         (a, b) =>
           (norm(a.name).startsWith(tokens[0]) ? 0 : 1) -
           (norm(b.name).startsWith(tokens[0]) ? 0 : 1),
       );
     }
-    const out = list.slice(0, 40).map((c) => ({
-      value: c,
-      html: `<span class="co-main"><span class="co-name">${esc(c.name)}</span><span class="co-sub">${esc(c.group)}</span></span>${inBasket.has(c.id) ? `<span class="combo-tag">×${inBasket.get(c.id)}</span>` : ""}`,
-    }));
-    if (list.length > 40)
-      out.more = `Още ${list.length - 40} — пиши, за да стесниш търсенето`;
+
+    const out = catList.slice(0, tokens.length ? 16 : 36).map((c) => {
+      const key = `c:${c.id}`;
+      return {
+        kind: "category",
+        value: c,
+        html: `<span class="co-main"><span class="co-name">${esc(c.name)}</span><span class="co-sub">Обща категория · ${esc(c.group)}</span></span>${inBasket.has(key) ? `<span class="combo-tag">×${inBasket.get(key)}</span>` : ""}`,
+      };
+    });
+
+    if (tokens.length && catalog.rows.length) {
+      const prodMatches = catalog.rows
+        .filter((p) => {
+          const hay =
+            catalog.productSearchText.get(p) ||
+            norm(`${p.name} ${displayChain(p.chain_name)}`);
+          const catHay = norm(catName(p.category_id));
+          return tokens.every((t) => hay.includes(t) || catHay.includes(t));
+        })
+        .sort((a, b) => productEffectivePrice(a) - productEffectivePrice(b))
+        .slice(0, 18);
+
+      prodMatches.forEach((p) => {
+        const key = makeItemKey({
+          category_id: p.category_id,
+          product_id: p.product_id,
+          chain_name: p.chain_name,
+        });
+        out.push({
+          kind: "product",
+          value: p,
+          html: `<span class="co-main"><span class="co-name">${esc(p.name)}</span><span class="co-sub">${esc(displayChain(p.chain_name))} · ${eur(productEffectivePrice(p))} · ${esc(catName(p.category_id))}</span></span>${inBasket.has(key) ? `<span class="combo-tag">×${inBasket.get(key)}</span>` : '<span class="combo-tag">Продукт</span>'}`,
+        });
+      });
+    }
+
+    if (!tokens.length && catList.length > 36) {
+      out.more = `Още ${catList.length - 36} категории — пиши име на продукт, марка или магазин`;
+    } else if (tokens.length && !catalog.loaded && cityProductsWarming) {
+      out.more = "Зареждане на конкретните продукти за " + cityName() + "…";
+    }
     return out;
   }
 
@@ -560,28 +678,131 @@
     saveState();
     renderBasket();
     renderMobileBar();
+    if (state.tab === "catalog" && catalog.loaded) renderCatalog();
+    if (state.tab === "deals" && rt.deals.loaded) renderDeals();
     scheduleRefresh();
   }
+
   function addCategory(id, qty = 1, opts = {}) {
-    const ex = state.items.find((i) => i.category_id === id);
-    if (ex) ex.qty = clamp(ex.qty + qty, 1, 99);
-    else state.items.push({ category_id: id, qty: clamp(qty, 1, 99) });
+    const cid = Number(id);
+    if (!Number.isFinite(cid)) return;
+    const key = `c:${cid}`;
+    const ex = findBasketItem(key);
+    if (ex) {
+      ex.qty = clamp(ex.qty + qty, 1, 99);
+    } else {
+      state.items.push({
+        item_key: key,
+        category_id: cid,
+        qty: clamp(qty, 1, 99),
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      });
+    }
     commitBasket();
-    if (!opts.silent) toast(`Добавено: ${catName(id)}`);
+    if (!opts.silent) toast(`Добавена категория: ${catName(cid)}`);
   }
-  function changeQty(id, delta) {
-    const it = state.items.find((i) => i.category_id === id);
+
+  function addSpecificProduct(prod, qty = 1, opts = {}) {
+    if (!prod) return;
+    const cid = Number(prod.category_id);
+    const pid = Number(prod.product_id);
+    if (!Number.isFinite(cid) || !Number.isFinite(pid)) return;
+    const chain = prod.chain_name ? String(prod.chain_name).trim() : null;
+    const name = String(prod.name || prod.product_name || catName(cid)).trim();
+    const key = makeItemKey({
+      category_id: cid,
+      product_id: pid,
+      chain_name: chain,
+    });
+    const ex = findBasketItem(key);
+    if (ex) {
+      ex.qty = clamp(ex.qty + qty, 1, 99);
+      ex.product_name = name;
+    } else {
+      state.items.push({
+        item_key: key,
+        category_id: cid,
+        qty: clamp(qty, 1, 99),
+        product_id: pid,
+        product_name: name,
+        chain_name: chain,
+      });
+    }
+    commitBasket();
+    if (!opts.silent) {
+      toast(`Добавено: ${name}${chain ? ` (${displayChain(chain)})` : ""}`);
+    }
+  }
+
+  function replaceItemSelection(oldItemKey, nextSelection) {
+    const idx = state.items.findIndex((i) => i.item_key === oldItemKey);
+    if (idx === -1) {
+      if (nextSelection.product_id != null) addSpecificProduct(nextSelection);
+      else addCategory(nextSelection.category_id);
+      return;
+    }
+    const oldItem = state.items[idx];
+    const qty = oldItem.qty || 1;
+    const isSpec = nextSelection.product_id != null;
+    const cid = Number(nextSelection.category_id);
+    const pid = isSpec ? Number(nextSelection.product_id) : null;
+    const chain =
+      isSpec && nextSelection.chain_name
+        ? String(nextSelection.chain_name).trim()
+        : null;
+    const name = isSpec
+      ? String(nextSelection.name || nextSelection.product_name || catName(cid))
+      : null;
+    const newKey = makeItemKey({
+      category_id: cid,
+      product_id: pid,
+      chain_name: chain,
+    });
+
+    if (newKey === oldItemKey) {
+      if (isSpec) oldItem.product_name = name;
+      commitBasket();
+      return;
+    }
+
+    const dupIdx = state.items.findIndex((i) => i.item_key === newKey);
+    if (dupIdx !== -1) {
+      state.items[dupIdx].qty = clamp(state.items[dupIdx].qty + qty, 1, 99);
+      state.items.splice(idx, 1);
+    } else {
+      state.items[idx] = {
+        item_key: newKey,
+        category_id: cid,
+        qty,
+        product_id: pid,
+        product_name: name,
+        chain_name: chain,
+      };
+    }
+    commitBasket();
+    toast(
+      isSpec
+        ? `Избран продукт: ${name}${chain ? ` (${displayChain(chain)})` : ""}`
+        : `Превключено към обща категория: ${catName(cid)}`,
+    );
+  }
+
+  function changeQty(itemKey, delta) {
+    const it = findBasketItem(itemKey);
     if (!it) return;
     it.qty += delta;
     if (it.qty <= 0) {
-      removeItem(id);
+      removeItem(itemKey);
       return;
     }
     it.qty = clamp(it.qty, 1, 99);
     commitBasket();
   }
-  function setQty(id, raw, opts = {}) {
-    const it = state.items.find((i) => i.category_id === id);
+
+  function setQty(itemKey, raw, opts = {}) {
+    const it = findBasketItem(itemKey);
     if (!it) return false;
     const cleaned = String(raw == null ? "" : raw).replace(/\D+/g, "");
     if (!cleaned) return false;
@@ -589,7 +810,7 @@
     if (!Number.isFinite(n)) return false;
     if (n <= 0) {
       if (opts.allowRemove) {
-        removeItem(id);
+        removeItem(itemKey);
         return true;
       }
       return false;
@@ -614,11 +835,15 @@
     }
     return true;
   }
-  function removeItem(id) {
+
+  function removeItem(itemKey) {
+    const target = findBasketItem(itemKey);
+    if (!target) return;
+    const label = basketItemTitle(target);
     const before = clone(state.items);
-    state.items = state.items.filter((i) => i.category_id !== id);
+    state.items = state.items.filter((i) => i.item_key !== itemKey);
     commitBasket();
-    toast(`Премахнато: ${catName(id)}`, {
+    toast(`Премахнато: ${label}`, {
       action: {
         label: "Върни",
         fn: () => {
@@ -628,10 +853,28 @@
       },
     });
   }
+
+  function removeCategoryItems(catId) {
+    const cid = Number(catId);
+    const before = clone(state.items);
+    state.items = state.items.filter((i) => i.category_id !== cid);
+    if (state.items.length === before.length) return;
+    commitBasket();
+    toast(`Премахнато: ${catName(cid)}`, {
+      action: {
+        label: "Върни",
+        fn: () => {
+          state.items = before;
+          commitBasket();
+        },
+      },
+    });
+  }
+
   function replaceBasket(items, label) {
     const before = clone(state.items);
     state.items = cleanItems(
-      items.filter((i) => rt.catById.has(i.category_id)),
+      (items || []).filter((i) => rt.catById.has(Number(i.category_id))),
     );
     commitBasket();
     toast(label, {
@@ -644,20 +887,25 @@
       },
     });
   }
+
   function clearBasket() {
     if (!state.items.length) return;
     replaceBasket([], "Кошницата е изчистена");
   }
+
   function resetCatalogCache() {
     catalog.loaded = false;
     catalog.rows = [];
+    catalog.byProductKey = new Map();
     catalog.categoryIndex = [];
     catalog.shown = 12;
     catalog.expandedStores.clear();
     catalog.expandedChainGroups.clear();
     catalog.collapsedGroups.clear();
     catalog.storeSortByCategory.clear();
+    clearCityProductsCache();
   }
+
   function setCity(code, opts = {}) {
     if (!code || code === state.ekatte_code) return;
     state.ekatte_code = code;
@@ -727,7 +975,7 @@
   }
 
   async function diagnoseEmpty(seq) {
-    const cats = state.items.map((i) => i.category_id);
+    const cats = Array.from(new Set(state.items.map((i) => i.category_id)));
     const res = await mapLimit(cats, 4, (id) =>
       Data.products({ ekatte_code: state.ekatte_code, category_id: id }),
     );
@@ -744,7 +992,7 @@
     const seq = rt.reqSeq;
     rt.excludedDiagLoading = true;
     renderChainFilter();
-    const cats = state.items.map((i) => i.category_id);
+    const cats = Array.from(new Set(state.items.map((i) => i.category_id)));
     const res = await mapLimit(cats, 4, (id) =>
       Data.products({ ekatte_code: state.ekatte_code, category_id: id }),
     );
@@ -781,7 +1029,6 @@
     renderTrend();
 
     if (effectiveMode === "market") {
-      // Вземаме историята за продуктите от първите до 3 видими вериги (пазим връзките към БД)
       const sampleRankings = v.rk.slice(0, 3);
       const uniqueIds = Array.from(
         new Set(
@@ -862,7 +1109,7 @@
         : null;
     const preservedFocus = activeQtyEl
       ? {
-          cat: activeQtyEl.closest("[data-cat]").dataset.cat,
+          key: activeQtyEl.closest("[data-item-key]").dataset.itemKey,
           val: activeQtyEl.value,
           prev: activeQtyEl.dataset.prev || "",
           start: activeQtyEl.selectionStart,
@@ -876,27 +1123,84 @@
       ul.innerHTML = items
         .map((it) => {
           const cat = catOf(it.category_id);
-          const ch = rt.view
-            ? cheapestFor(rt.view.table, it.category_id)
+          const categoryLabel = catName(it.category_id);
+          const specific = isSpecificItem(it);
+          const title = specific
+            ? it.product_name || categoryLabel
+            : categoryLabel;
+          const byChain = tableMapForItem(rt.view, it.item_key, it.category_id);
+          const pinnedMatch =
+            specific && it.chain_name && byChain
+              ? byChain.get(it.chain_name)
+              : null;
+          const catOffer = specific
+            ? catalog.byProductKey.get(
+                `${it.product_id}|${it.chain_name || ""}`,
+              ) || catalog.byProductKey.get(String(it.product_id))
             : null;
-          const meta = ch
-            ? `най-евтино <b>${eur(ch.unit)}</b> · ${esc(displayChain(ch.chain))}`
-            : esc(cat ? cat.group : "");
-          return `<li class="b-item" data-cat="${it.category_id}">
-            <div class="b-main"><span class="b-name" title="${esc(catName(it.category_id))}">${esc(catName(it.category_id))}</span><span class="b-meta">${meta}</span></div>
-            <div class="qty" role="group" aria-label="Количество за ${esc(catName(it.category_id))}">
-              <button type="button" class="qty-btn" data-act="dec" aria-label="Намали количеството">−</button>
-              <input type="text" inputmode="numeric" pattern="[0-9]*" class="qty-val" data-qty-input value="${it.qty}" maxlength="2" aria-label="Количество за ${esc(catName(it.category_id))}" title="Кликни, за да въведеш количество (1–99)" />
-              <button type="button" class="qty-btn" data-act="inc" aria-label="Увеличи количеството">+</button>
+          const ch = rt.view
+            ? cheapestFor(rt.view.table, it.item_key) ||
+              cheapestFor(rt.view.table, `c:${it.category_id}`)
+            : null;
+
+          let tagsHtml = "";
+          let metaHtml = "";
+          if (specific) {
+            const storeTag = it.chain_name
+              ? `<span class="b-store-tag" style="--c:${chainColor(it.chain_name)}" title="${esc(it.chain_name)}"><span class="b-store-dot"></span>${esc(displayChain(it.chain_name))}</span>`
+              : "";
+            tagsHtml = `<div class="b-tags">
+              <span class="b-cat-tag" title="Категория: ${esc(categoryLabel)}">${esc(categoryLabel)}</span>
+              ${storeTag}
+            </div>`;
+
+            const unitPrice = pinnedMatch
+              ? pinnedMatch.qty
+                ? pinnedMatch.line_total / pinnedMatch.qty
+                : pinnedMatch.line_total
+              : catOffer
+                ? productEffectivePrice(catOffer)
+                : null;
+            if (unitPrice != null) {
+              metaHtml = `цена <b>${eur(unitPrice)}</b>/бр.${
+                ch && ch.unit < unitPrice - 0.005
+                  ? ` · най-евт. в кат. ${eur(ch.unit)} (${esc(displayChain(ch.chain))})`
+                  : ""
+              }`;
+            } else if (ch) {
+              metaHtml = `най-евт. в кат. <b>${eur(ch.unit)}</b> · ${esc(displayChain(ch.chain))}`;
+            } else {
+              metaHtml = esc(cat ? cat.group : "");
+            }
+          } else {
+            tagsHtml = `<div class="b-tags"><span class="b-cat-tag" title="Обща категория — сравнява най-евтиния вариант">Обща категория</span></div>`;
+            metaHtml = ch
+              ? `най-евтино <b>${eur(ch.unit)}</b> · ${esc(displayChain(ch.chain))}`
+              : esc(cat ? cat.group : "");
+          }
+
+          return `<li class="b-item${specific ? " is-specific" : ""}" data-item-key="${esc(it.item_key)}" data-cat="${it.category_id}">
+            <div class="b-main">
+              <span class="b-name" title="${esc(title)}">${esc(title)}</span>
+              ${tagsHtml}
+              ${metaHtml ? `<span class="b-meta">${metaHtml}</span>` : ""}
+              <button type="button" class="b-edit-link" data-act="pick">${icon("sliders", 12)} ${specific ? "Смени продукт / магазин" : "Избери конкретен продукт"}</button>
             </div>
-            <button type="button" class="icon-btn sm danger" data-act="remove" aria-label="Премахни ${esc(catName(it.category_id))}" title="Премахни">${icon("x", 15)}</button>
+            <div class="b-controls">
+              <div class="qty" role="group" aria-label="Количество за ${esc(title)}">
+                <button type="button" class="qty-btn" data-act="dec" aria-label="Намали количеството">−</button>
+                <input type="text" inputmode="numeric" pattern="[0-9]*" class="qty-val" data-qty-input value="${it.qty}" maxlength="2" aria-label="Количество за ${esc(title)}" title="Кликни, за да въведеш количество (1–99)" />
+                <button type="button" class="qty-btn" data-act="inc" aria-label="Увеличи количеството">+</button>
+              </div>
+              <button type="button" class="icon-btn sm danger" data-act="remove" aria-label="Премахни ${esc(title)}" title="Премахни">${icon("x", 15)}</button>
+            </div>
           </li>`;
         })
         .join("");
 
       if (preservedFocus) {
         const nextInp = ul.querySelector(
-          `[data-cat="${CSS.escape(preservedFocus.cat)}"] [data-qty-input]`,
+          `[data-item-key="${CSS.escape(preservedFocus.key)}"] [data-qty-input]`,
         );
         if (nextInp) {
           nextInp.value = preservedFocus.val;
@@ -921,16 +1225,16 @@
   }
 
   function renderQuickChips() {
-    const inBasket = new Set(state.items.map((i) => i.category_id));
+    const inBasketCats = new Set(state.items.map((i) => i.category_id));
     let cats = (rt.popularIds || [])
-      .filter((id) => rt.catById.has(id) && !inBasket.has(id))
+      .filter((id) => rt.catById.has(id) && !inBasketCats.has(id))
       .slice(0, 4)
       .map((id) => rt.catById.get(id));
     if (cats.length < 4) {
       const extra = rt.meta.categories
         .filter(
           (c) =>
-            !inBasket.has(c.id) &&
+            !inBasketCats.has(c.id) &&
             !cats.includes(c) &&
             !norm(c.name).includes("оцет"),
         )
@@ -941,7 +1245,7 @@
       ? cats
           .map(
             (c) =>
-              `<button type="button" class="chip" data-quick="${c.id}" title="Добави: ${esc(c.name)}">${icon("plus", 13)} ${esc(smartShortName(c))}</button>`,
+              `<button type="button" class="chip" data-quick="${c.id}" title="Добави категория: ${esc(c.name)}">${icon("plus", 13)} ${esc(smartShortName(c))}</button>`,
           )
           .join("")
       : "";
@@ -991,7 +1295,7 @@
     return `<div class="state-card">
       <div class="state-ic">${icon("cart", 30)}</div>
       <h3>Започни със своята кошница</h3>
-      <p>Добави продукти отляво и веднага ще видиш в коя верига са най-евтини, кои промоции са истински и как да пазаруваш най-изгодно.</p>
+      <p>Добави конкретни продукти от каталога или общи категории отляво и веднага ще видиш в коя верига са най-евтини.</p>
       <div class="state-actions">
         ${tpl.map((t) => `<button type="button" class="btn btn-soft" data-template="${t.id}">${t.emoji} ${esc(t.name)}</button>`).join("")}
         <button type="button" class="btn btn-ghost" data-focus-search>${icon("search", 16)} Търси продукт</button>
@@ -1081,6 +1385,66 @@
     </section>`;
   }
 
+  function renderSpecificCompareNote(v) {
+    const noteEl = $("#specific-compare-note");
+    if (!noteEl) return;
+    const specificItems = state.items.filter(isSpecificItem);
+    if (!specificItems.length || !v) {
+      noteEl.innerHTML = "";
+      return;
+    }
+
+    const details = specificItems
+      .map((it) => {
+        const shopTxt = it.chain_name
+          ? ` · ${displayChain(it.chain_name)}`
+          : "";
+        return `<li title="${esc(it.product_name || catName(it.category_id))} (${esc(catName(it.category_id))})"><span><b>${esc(it.product_name || catName(it.category_id))}</b>${esc(shopTxt)}</span></li>`;
+      })
+      .join("");
+
+    noteEl.innerHTML = `<div class="compare-note">
+      <span class="cn-ic">${icon("info", 18)}</span>
+      <div class="cn-body">
+        <strong>Сравнение на конкретен продукт срещу категория</strong>
+        <p>За избрания магазин се изчислява точният избран продукт, а при останалите вериги се сравнява <b>най-евтиният наличен продукт от същата категория</b> в съответния магазин.</p>
+        <ul class="cn-list">${details}</ul>
+      </div>
+    </div>`;
+  }
+
+  function matchLineSubHTML(it, chainName) {
+    const cleanChain = displayChain(chainName);
+    const categoryLabel = catName(it.category_id);
+    if (it.match_type === "exact_product") {
+      return `<span class="match-pill exact">Избран продукт · ${esc(cleanChain)}</span><span class="line-cat">${esc(categoryLabel)}</span>`;
+    }
+    if (it.match_type === "category_vs_specific") {
+      const req = findBasketItem(it.item_key);
+      const reqName = (req && req.product_name) || "избрания продукт";
+      const reqChain =
+        it.requested_chain_name || (req && req.chain_name) || null;
+      return `<span class="match-pill fallback">Най-евтин от категорията в ${esc(cleanChain)}</span><span class="line-vs">спрямо ${esc(reqName)}${reqChain ? ` (${esc(displayChain(reqChain))})` : ""}</span>`;
+    }
+    return `<span class="line-cat">Най-евтин от „${esc(categoryLabel)}“ в ${esc(cleanChain)}</span>`;
+  }
+
+  function matchClarificationPlain(it, chainName) {
+    const cleanChain = displayChain(chainName);
+    const categoryLabel = catName(it.category_id);
+    if (it.match_type === "exact_product") {
+      return `Избран продукт · ${cleanChain} · ${categoryLabel}`;
+    }
+    if (it.match_type === "category_vs_specific") {
+      const req = findBasketItem(it.item_key);
+      const reqName = (req && req.product_name) || "избрания продукт";
+      const reqChain =
+        it.requested_chain_name || (req && req.chain_name) || null;
+      return `Най-евтин от „${categoryLabel}“ в ${cleanChain} (спрямо ${reqName}${reqChain ? ` в ${displayChain(reqChain)}` : ""})`;
+    }
+    return `Най-евтин от „${categoryLabel}“ в ${cleanChain}`;
+  }
+
   function renderCompare() {
     const hero = $("#hero");
     const body = $("#compare-body");
@@ -1119,6 +1483,7 @@
 
     renderKpis(v);
     renderChainFilter();
+    renderSpecificCompareNote(v);
     $("#results-message").textContent =
       `Класация на ${countLabel(v.rk.length, "верига", "вериги")} с пълната кошница (${countLabel(state.items.length, "продукт", "продукта")}) в ${cityName()}.`;
     $$("#rank-seg [data-rank]").forEach((b) =>
@@ -1230,8 +1595,13 @@
         const items = r.matched_items
           .map((it) => {
             const promo = hasPromo(it);
-            return `<li><button type="button" class="line" data-hist="${esc(it.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${it.category_id}" data-name="${esc(it.product_name)}" title="Виж ценовата история">
-              <span class="line-qty">${it.qty}×</span><span class="line-name">${esc(it.product_name)}</span>
+            const clarifyPlain = matchClarificationPlain(it, r.chain_name);
+            return `<li><button type="button" class="line" data-hist="${esc(it.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${it.category_id}" data-item-key="${esc(it.item_key)}" data-name="${esc(it.product_name)}" title="${esc(clarifyPlain)} — кликни за ценова история">
+              <span class="line-qty">${it.qty}×</span>
+              <span class="line-main">
+                <span class="line-name">${esc(it.product_name)}</span>
+                <span class="line-sub">${matchLineSubHTML(it, r.chain_name)}</span>
+              </span>
               <span class="line-price">${promo ? `<s>${eur(it.unit_regular_price * it.qty)}</s>` : ""}<b class="${promo ? "is-promo" : ""}">${eur(it.line_total)}</b></span>
             </button></li>`;
           })
@@ -1252,7 +1622,9 @@
   }
 
   function matrixHTML(v) {
-    const rows = state.items.filter((i) => v.table.has(i.category_id));
+    const rows = state.items.filter(
+      (i) => !!tableMapForItem(v, i.item_key, i.category_id),
+    );
     const head = v.rk
       .map(
         (r) =>
@@ -1261,7 +1633,7 @@
       .join("");
     const body = rows
       .map((i) => {
-        const byChain = v.table.get(i.category_id);
+        const byChain = tableMapForItem(v, i.item_key, i.category_id);
         const min = Math.min.apply(
           null,
           Array.from(byChain.values()).map((x) => x.line_total),
@@ -1279,13 +1651,32 @@
                     100,
                 )
               : 0;
-            return `<td><button type="button" class="cell${best ? " best" : ""}${promo ? " promo" : ""}" data-hist="${esc(it.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${it.category_id}" data-name="${esc(it.product_name)}" title="${esc(it.product_name)}">
+            const clarifyPlain = matchClarificationPlain(it, r.chain_name);
+            let tagHtml = "";
+            if (it.match_type === "exact_product") {
+              tagHtml = `<span class="cell-tag exact">Избран продукт</span>`;
+            } else if (it.match_type === "category_vs_specific") {
+              tagHtml = `<span class="cell-tag fallback">Най-евт. в кат.</span>`;
+            }
+            const promoSub = promo
+              ? `${icon("tag", 11)} −${disc}%`
+              : it.qty > 1
+                ? `${eur(it.line_total / it.qty)}/бр.`
+                : "";
+            return `<td><button type="button" class="cell${best ? " best" : ""}${promo ? " promo" : ""}" data-hist="${esc(it.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${it.category_id}" data-item-key="${esc(it.item_key)}" data-name="${esc(it.product_name)}" title="${esc(it.product_name)} — ${esc(clarifyPlain)}">
               <b>${eur(it.line_total)}</b>
-              <small>${promo ? `${icon("tag", 11)} −${disc}%` : it.qty > 1 ? `${eur(it.line_total / it.qty)}/бр.` : "&nbsp;"}</small>
+              ${tagHtml}
+              ${promoSub ? `<small>${promoSub}</small>` : ""}
+              <span class="cell-prod">${esc(it.product_name)}</span>
             </button></td>`;
           })
           .join("");
-        return `<tr><th scope="row"><span class="m-name" title="${esc(catName(i.category_id))}">${esc(catName(i.category_id))}</span><span class="m-qty">${i.qty} бр.</span></th>${cells}</tr>`;
+        const specific = isSpecificItem(i);
+        const rowTitle = basketItemTitle(i);
+        const rowSub = specific
+          ? `${catName(i.category_id)}${i.chain_name ? ` · ${displayChain(i.chain_name)}` : ""}`
+          : "Обща категория";
+        return `<tr><th scope="row"><span class="m-name" title="${esc(rowTitle)}">${esc(rowTitle)}</span><span class="m-sub" title="${esc(rowSub)}">${esc(rowSub)}</span><span class="m-qty">${i.qty} бр.</span></th>${cells}</tr>`;
       })
       .join("");
     const foot = v.rk.map((r) => `<td>${eur(r.total_cost)}</td>`).join("");
@@ -1333,7 +1724,6 @@
     }
 
     if (t.state === "single_day" || t.state === "empty") {
-      // Грациозно скриваме празния панел, вместо да показваме празна кутия
       card.hidden = true;
       kpi.innerHTML = `<span class="kpi-label">${icon("trend-up", 15)} Промяна на цените</span>
         <div class="kpi-row"><strong class="kpi-value">Днешни цени</strong><span class="kpi-chip">Следим</span></div>
@@ -1367,7 +1757,7 @@
       `<div class="trend-list">${rows
         .map(
           (r) =>
-            `<button type="button" class="trend-row" data-hist="${esc(r.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${r.category_id}" data-name="${esc(r.name)}">
+            `<button type="button" class="trend-row" data-hist="${esc(r.product_id)}" data-chain="${esc(r.chain_name)}" data-cat="${r.category_id}" data-item-key="${esc(r.item_key || `c:${r.category_id}`)}" data-name="${esc(r.name)}">
               <span class="t-name" title="${esc(r.name)}">${esc(r.name)}</span>
               <span class="t-prices">${eur(r.then)} → ${eur(r.now)}</span>
               <span class="delta ${r.pct > 0.0005 ? "up" : r.pct < -0.0005 ? "down" : ""}">${fmtPct(r.pct)}</span>
@@ -1383,7 +1773,8 @@
   }
 
   /* ───────────────────────── рендер: план ───────────────────────── */
-  const checkKey = (chain, cat) => `${state.ekatte_code}|${chain}|${cat}`;
+  const checkKey = (chain, itemKey) =>
+    `${state.ekatte_code}|${chain}|${itemKey}`;
 
   function currentPlan() {
     const v = rt.view;
@@ -1424,7 +1815,7 @@
     let remaining = 0;
     plan.stores.forEach((s) =>
       s.items.forEach((it) => {
-        if (!state.checked[checkKey(it.chain, it.category_id)])
+        if (!state.checked[checkKey(it.chain, it.item_key)])
           remaining += it.line_total;
       }),
     );
@@ -1438,16 +1829,19 @@
       .map((s) => {
         const clean = displayChain(s.chain);
         const done = s.items.filter(
-          (it) => state.checked[checkKey(it.chain, it.category_id)],
+          (it) => state.checked[checkKey(it.chain, it.item_key)],
         ).length;
         const lis = s.items
           .map((it) => {
-            const key = checkKey(it.chain, it.category_id);
+            const key = checkKey(it.chain, it.item_key);
             const isDone = !!state.checked[key];
             const promo = hasPromo(it);
             return `<li class="check${isDone ? " done" : ""}"><label>
               <input type="checkbox" data-check="${esc(key)}"${isDone ? " checked" : ""}><span class="box">${icon("check", 14)}</span>
-              <span class="c-name"><b>${it.qty}×</b> ${esc(it.product_name)}</span>
+              <span class="c-main">
+                <span class="c-name"><b>${it.qty}×</b> ${esc(it.product_name)}</span>
+                <span class="c-sub">${matchLineSubHTML(it, s.chain)}</span>
+              </span>
               <span class="c-price">${promo ? `<s>${eur(it.unit_regular_price * it.qty)}</s>` : ""}<span class="${promo ? "is-promo" : ""}">${eur(it.line_total)}</span></span>
             </label></li>`;
           })
@@ -1470,7 +1864,7 @@
       lines.push(`📍 ${displayChain(s.chain)} — ${eur(s.subtotal)}`);
       s.items.forEach((it) =>
         lines.push(
-          `  ${state.checked[checkKey(it.chain, it.category_id)] ? "☑" : "☐"} ${it.qty}× ${it.product_name} — ${eur(it.line_total)}`,
+          `  ${state.checked[checkKey(it.chain, it.item_key)] ? "☑" : "☐"} ${it.qty}× ${it.product_name} (${catName(it.category_id)}) — ${eur(it.line_total)}`,
         ),
       );
       lines.push("");
@@ -1481,6 +1875,19 @@
   }
 
   /* ───────────────────────── каталог: всички продукти по групи ───────────────────────── */
+  function populateCatalogFromRows(rows) {
+    catalog.rows = rows || [];
+    catalog.byProductKey = new Map();
+    catalog.rows.forEach((p) => {
+      catalog.byProductKey.set(`${p.product_id}|${p.chain_name}`, p);
+      if (!catalog.byProductKey.has(String(p.product_id))) {
+        catalog.byProductKey.set(String(p.product_id), p);
+      }
+    });
+    catalog.categoryIndex = buildCatalogIndex(catalog.rows);
+    catalog.loaded = true;
+  }
+
   async function loadCatalog() {
     if (catalog.loading) return;
     const requestId = ++catalog.requestId;
@@ -1490,7 +1897,7 @@
     renderCatalog();
 
     try {
-      const rows = await Data.products({ ekatte_code: city });
+      const rows = await getCityProducts(city);
       if (requestId !== catalog.requestId) return;
       if (city !== state.ekatte_code) {
         catalog.loading = false;
@@ -1498,9 +1905,8 @@
         loadCatalog();
         return;
       }
-      catalog.rows = rows;
-      catalog.categoryIndex = buildCatalogIndex(rows);
-      catalog.loaded = true;
+      populateCatalogFromRows(rows);
+      renderBasket();
     } catch (err) {
       if (requestId !== catalog.requestId) return;
       console.error("Не успяхме да заредим каталога:", err);
@@ -1538,7 +1944,7 @@
 
     return Array.from(byCategory.values()).map((category) => {
       category.rows.sort(
-        (a, b) => Number(a.effective_price) - Number(b.effective_price),
+        (a, b) => productEffectivePrice(a) - productEffectivePrice(b),
       );
       category.lowest = category.rows[0] || null;
       return category;
@@ -1550,8 +1956,8 @@
     if (sub) {
       sub.textContent =
         rt.mode === "live"
-          ? "Сравни цените на различните марки в една продуктова група."
-          : "Сравни различни марки в една продуктова група (демо режим с примерни цени).";
+          ? "Кликни конкретен продукт, за да го добавиш с магазина му, или добави цяла категория."
+          : "Кликни конкретен продукт, за да го добавиш с магазина му (демо режим с примерни цени).";
     }
     const count = $("#catalog-count");
     const grid = $("#catalog-grid");
@@ -1590,6 +1996,7 @@
       return;
     }
 
+    const inBasketQty = new Map(state.items.map((i) => [i.item_key, i.qty]));
     const query = norm(catalog.query);
     const eligibleCategories = catalog.categoryIndex.filter(
       (category) =>
@@ -1624,8 +2031,8 @@
             .filter(Boolean);
     groups.sort(
       (a, b) =>
-        Number(a.lowest && a.lowest.effective_price) -
-        Number(b.lowest && b.lowest.effective_price),
+        productEffectivePrice(a.lowest || {}) -
+        productEffectivePrice(b.lowest || {}),
     );
 
     const itemCount = groups.reduce(
@@ -1656,6 +2063,7 @@
     grid.innerHTML = visibleGroups
       .map((group) => {
         const low = group.lowest;
+        const lowPrice = productEffectivePrice(low);
         const storeSort =
           catalog.storeSortByCategory.get(group.id) || "price-asc";
         const storesForGroup = Array.from(
@@ -1667,9 +2075,13 @@
           }, new Map()),
         ).map(([chain, offers]) => {
           offers.sort(
-            (a, b) => Number(a.effective_price) - Number(b.effective_price),
+            (a, b) => productEffectivePrice(a) - productEffectivePrice(b),
           );
-          return { chain, offers, cheapest: Number(offers[0].effective_price) };
+          return {
+            chain,
+            offers,
+            cheapest: productEffectivePrice(offers[0]),
+          };
         });
         storesForGroup.sort((a, b) => {
           if (storeSort === "name")
@@ -1699,17 +2111,30 @@
             const offersHtml = visibleOffers
               .map((p) => {
                 const regular = Number(p.regular_price) || 0;
-                const current =
-                  p.effective_price == null
-                    ? regular
-                    : Number(p.effective_price);
+                const current = productEffectivePrice(p);
                 const promo =
-                  p.promo_price != null && Number(p.promo_price) < regular;
-                const cheapest =
-                  Math.abs(current - Number(low.effective_price)) < 0.000001;
+                  state.include_promos &&
+                  p.promo_price != null &&
+                  Number(p.promo_price) < regular;
+                const cheapest = Math.abs(current - lowPrice) < 0.000001;
+                const pKey = makeItemKey({
+                  category_id: p.category_id,
+                  product_id: p.product_id,
+                  chain_name: p.chain_name,
+                });
+                const addedQty = inBasketQty.get(pKey) || 0;
                 return (
                   '<article class="catalog-offer' +
                   (cheapest ? " is-cheapest" : "") +
+                  (addedQty ? " in-basket" : "") +
+                  '" data-offer-card data-add-prod="' +
+                  esc(p.product_id) +
+                  '" data-add-chain="' +
+                  esc(p.chain_name) +
+                  '" data-add-cat="' +
+                  Number(p.category_id) +
+                  '" data-add-name="' +
+                  esc(p.name) +
                   '">' +
                   '<div class="catalog-offer-name">' +
                   esc(p.name) +
@@ -1723,15 +2148,35 @@
                   "</strong>" +
                   (promo ? '<span class="catalog-promo">Промоция</span>' : "") +
                   "</div>" +
+                  '<div class="catalog-offer-actions">' +
+                  '<button type="button" class="btn ' +
+                  (addedQty ? "btn-primary" : "btn-soft") +
+                  ' btn-sm btn-add-offer" data-add-prod="' +
+                  esc(p.product_id) +
+                  '" data-add-chain="' +
+                  esc(p.chain_name) +
+                  '" data-add-cat="' +
+                  Number(p.category_id) +
+                  '" data-add-name="' +
+                  esc(p.name) +
+                  '">' +
+                  '<span data-icon="' +
+                  (addedQty ? "check" : "plus") +
+                  '" data-size="14"></span> ' +
+                  (addedQty ? "Добавено ×" + addedQty : "Добави") +
+                  "</button>" +
                   '<button type="button" class="btn btn-ghost btn-sm" data-hist="' +
                   esc(p.product_id) +
                   '" data-chain="' +
                   esc(p.chain_name) +
                   '" data-cat="' +
                   Number(p.category_id) +
+                  '" data-item-key="' +
+                  esc(pKey) +
                   '" data-name="' +
                   esc(p.name) +
                   '">История</button>' +
+                  "</div>" +
                   "</article>"
                 );
               })
@@ -1781,6 +2226,7 @@
             : "";
         const chainCount = storesForGroup.length;
         const collapsed = catalog.collapsedGroups.has(group.id);
+        const catInBasket = inBasketQty.get(`c:${group.id}`) || 0;
         return (
           '<article class="catalog-group">' +
           '<div class="catalog-group-head">' +
@@ -1792,7 +2238,7 @@
           countLabel(chainCount, "верига", "вериги") +
           "</p></div>" +
           '<div class="catalog-best"><span>Най-евтин вариант</span><strong>' +
-          eur(low.effective_price) +
+          eur(lowPrice) +
           "</strong><small>" +
           esc(displayChain(low.chain_name)) +
           " · " +
@@ -1823,9 +2269,16 @@
           '"><span data-icon="' +
           (collapsed ? "chevron-down" : "chevron-up") +
           '" data-size="16"></span></button>' +
-          '<button type="button" class="btn btn-soft btn-sm" data-add-cat="' +
+          '<div class="catalog-group-actions">' +
+          '<button type="button" class="btn btn-soft btn-sm" data-pick-cat="' +
           group.id +
-          '"><span data-icon="plus" data-size="14"></span> В кошницата</button>' +
+          '" title="Избери конкретен продукт и магазин от тази категория"><span data-icon="sliders" data-size="14"></span> Избери продукт</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-add-cat="' +
+          group.id +
+          '" title="Добави цялата категория (сравнява най-евтиния вариант във всяка верига)"><span data-icon="plus" data-size="14"></span> ' +
+          (catInBasket ? "Категория ×" + catInBasket : "Обща категория") +
+          "</button>" +
+          "</div>" +
           "</div>" +
           '<div class="catalog-stores" id="catalog-stores-' +
           group.id +
@@ -1844,6 +2297,203 @@
     if (!more.hidden) {
       more.textContent = "Покажи още (" + (groups.length - catalog.shown) + ")";
     }
+  }
+
+  /* ───────────────────────── диалог: избор на конкретен продукт и магазин ───────────────────────── */
+  async function openProductPicker(categoryId, opts = {}) {
+    const cid = Number(categoryId);
+    if (!Number.isFinite(cid)) return;
+
+    picker.categoryId = cid;
+    picker.replaceItemKey = opts.replaceItemKey || null;
+    picker.query = "";
+    picker.chain = "all";
+    picker.sort = "price-asc";
+    picker.error = false;
+    picker.loading = true;
+    picker.products = [];
+
+    $("#picker-title").textContent = catName(cid);
+    $("#picker-subtitle").textContent = picker.replaceItemKey
+      ? `Смени избора за тази позиция в ${cityName()} — избери конкретен продукт и магазин или обща категория.`
+      : `Избери конкретен продукт и магазин в ${cityName()} или добави цялата категория.`;
+    $("#picker-q").value = "";
+    $("#picker-sort").value = "price-asc";
+
+    const d = $("#product-picker-dialog");
+    if (d.showModal) {
+      if (!d.open) d.showModal();
+    } else {
+      d.setAttribute("open", "");
+    }
+
+    renderProductPicker();
+
+    const reqId = ++picker.requestId;
+    const city = state.ekatte_code;
+    try {
+      const all = catalog.loaded ? catalog.rows : await getCityProducts(city);
+      if (reqId !== picker.requestId) return;
+      if (!catalog.loaded && city === state.ekatte_code) {
+        populateCatalogFromRows(all);
+        renderBasket();
+      }
+      picker.products = (all || []).filter(
+        (p) => Number(p.category_id) === cid,
+      );
+      picker.loading = false;
+    } catch (err) {
+      if (reqId !== picker.requestId) return;
+      console.error("Грешка при зареждане на продуктите за категория:", err);
+      picker.loading = false;
+      picker.error = true;
+    }
+    renderProductPicker();
+  }
+
+  function closeProductPicker() {
+    const d = $("#product-picker-dialog");
+    if (!d) return;
+    if (d.close) d.close();
+    else d.removeAttribute("open");
+    picker.replaceItemKey = null;
+  }
+
+  function renderProductPicker() {
+    const generalSlot = $("#picker-general-slot");
+    const chainSelect = $("#picker-chain");
+    const countEl = $("#picker-count");
+    const listEl = $("#picker-list");
+    if (!generalSlot || !chainSelect || !countEl || !listEl) return;
+
+    const cid = picker.categoryId;
+    const currentItem = picker.replaceItemKey
+      ? findBasketItem(picker.replaceItemKey)
+      : null;
+    const isCurrentlyGeneral = !!(currentItem && !isSpecificItem(currentItem));
+
+    generalSlot.innerHTML = `<div class="picker-general-card${isCurrentlyGeneral ? " is-selected" : ""}">
+      <div class="picker-general-info">
+        <strong>Обща категория: ${esc(catName(cid))}</strong>
+        <span>Автоматично сравнява най-евтиния наличен вариант във всяка търговска верига.</span>
+      </div>
+      <button type="button" class="btn ${isCurrentlyGeneral ? "btn-primary" : "btn-soft"} btn-sm" data-picker-choose-general>
+        ${isCurrentlyGeneral ? `${icon("check", 14)} Избрано` : picker.replaceItemKey ? "Обща категория" : `${icon("plus", 14)} Добави категорията`}
+      </button>
+    </div>`;
+
+    const chains = Array.from(
+      new Set(picker.products.map((p) => p.chain_name)),
+    ).sort((a, b) => displayChain(a).localeCompare(displayChain(b), "bg"));
+    chainSelect.innerHTML =
+      '<option value="all">Всички магазини (' +
+      chains.length +
+      ")</option>" +
+      chains
+        .map(
+          (ch) =>
+            `<option value="${esc(ch)}">${esc(displayChain(ch))}</option>`,
+        )
+        .join("");
+    if (picker.chain !== "all" && !chains.includes(picker.chain)) {
+      picker.chain = "all";
+    }
+    chainSelect.value = picker.chain;
+
+    if (picker.loading) {
+      countEl.textContent = "Зареждане на предложенията…";
+      listEl.innerHTML = '<div class="skel" style="height:64px"></div>'.repeat(
+        4,
+      );
+      return;
+    }
+
+    if (picker.error) {
+      countEl.textContent = "Грешка при зареждане";
+      listEl.innerHTML =
+        '<div class="state-inline">Не успяхме да заредим продуктите за тази категория.</div>';
+      return;
+    }
+
+    const q = norm(picker.query);
+    let rows = picker.products.filter((p) => {
+      if (picker.chain !== "all" && p.chain_name !== picker.chain) return false;
+      if (!q) return true;
+      return norm(`${p.name} ${displayChain(p.chain_name)}`).includes(q);
+    });
+
+    rows = rows.slice();
+    if (picker.sort === "price-desc") {
+      rows.sort((a, b) => productEffectivePrice(b) - productEffectivePrice(a));
+    } else if (picker.sort === "name") {
+      rows.sort((a, b) => a.name.localeCompare(b.name, "bg"));
+    } else {
+      rows.sort((a, b) => productEffectivePrice(a) - productEffectivePrice(b));
+    }
+
+    const minPrice = picker.products.length
+      ? Math.min(...picker.products.map(productEffectivePrice))
+      : null;
+    const inBasketQty = new Map(state.items.map((i) => [i.item_key, i.qty]));
+
+    countEl.textContent = `${countLabel(rows.length, "предложение", "предложения")} в ${countLabel(chains.length, "магазин", "магазина")}`;
+
+    if (!rows.length) {
+      listEl.innerHTML =
+        '<div class="state-inline">Няма продукти, които отговарят на филтъра.</div>';
+      return;
+    }
+
+    listEl.innerHTML = rows
+      .slice(0, 120)
+      .map((p) => {
+        const reg = Number(p.regular_price) || 0;
+        const cur = productEffectivePrice(p);
+        const promo =
+          state.include_promos &&
+          p.promo_price != null &&
+          Number(p.promo_price) < reg;
+        const isCheapest =
+          minPrice != null && Math.abs(cur - minPrice) < 0.000001;
+        const pKey = makeItemKey({
+          category_id: p.category_id,
+          product_id: p.product_id,
+          chain_name: p.chain_name,
+        });
+        const isSelected = !!(
+          picker.replaceItemKey && picker.replaceItemKey === pKey
+        );
+        const addedQty = inBasketQty.get(pKey) || 0;
+
+        return `<div class="picker-item${isCheapest ? " is-cheapest" : ""}${isSelected ? " is-selected" : ""}">
+          <div class="picker-item-main">
+            ${avatar(p.chain_name)}
+            <div class="picker-item-text">
+              <span class="picker-item-name">${esc(p.name)}</span>
+              <span class="picker-item-sub">
+                <span${chainTitleAttr(p.chain_name)}>${esc(displayChain(p.chain_name))}</span>
+                ${isCheapest ? '<span class="catalog-cheapest-badge">Най-евтин</span>' : ""}
+                ${promo ? '<span class="catalog-promo">Промоция</span>' : ""}
+              </span>
+            </div>
+          </div>
+          <div class="picker-item-right">
+            <div class="picker-item-price">${promo ? `<s>${eur(reg)}</s>` : ""}<strong class="${promo ? "is-promo" : ""}">${eur(cur)}</strong></div>
+            <button type="button" class="btn ${isSelected || addedQty ? "btn-primary" : "btn-soft"} btn-sm" data-picker-pick-prod="${esc(p.product_id)}" data-picker-pick-chain="${esc(p.chain_name)}" data-picker-pick-name="${esc(p.name)}">
+              ${
+                isSelected
+                  ? `${icon("check", 14)} Избран`
+                  : picker.replaceItemKey
+                    ? "Избери"
+                    : addedQty
+                      ? `${icon("plus", 14)} ×${addedQty}`
+                      : `${icon("plus", 14)} Добави`
+              }
+            </button>
+          </div>
+        </div>`;
+      })
+      .join("");
   }
 
   /* ───────────────────────── промоции ───────────────────────── */
@@ -1955,19 +2605,26 @@
       more.hidden = true;
       return;
     }
+    const inBasketQty = new Map(state.items.map((i) => [i.item_key, i.qty]));
     const shown = list.slice(0, d.shown);
     grid.innerHTML = shown
       .map((x, i) => {
         const st = d.verified.get(x.product_id);
-        return `<article class="deal" data-deal="${esc(x.product_id)}" style="animation-delay:${Math.min(i, 11) * 25}ms">
+        const pKey = makeItemKey({
+          category_id: x.category_id,
+          product_id: x.product_id,
+          chain_name: x.chain_name,
+        });
+        const addedQty = inBasketQty.get(pKey) || 0;
+        return `<article class="deal${addedQty ? " in-basket" : ""}" data-deal="${esc(x.product_id)}" style="animation-delay:${Math.min(i, 11) * 25}ms">
           <div class="deal-top">${avatar(x.chain_name)}<span class="deal-chain"${chainTitleAttr(x.chain_name)}>${esc(displayChain(x.chain_name))}</span><span class="deal-pct">−${Math.round(x.pct * 100)}%</span></div>
           <h3 class="deal-name">${esc(x.name)}</h3>
           <p class="deal-cat">${esc(x.catName)}</p>
           <div class="deal-price"><strong>${eur(x.promo_price)}</strong><s>${eur(x.regular_price)}</s></div>
           <div class="deal-verify" data-state="${st || "pending"}">${verifyBadge(st)}</div>
           <div class="deal-actions">
-            <button type="button" class="btn btn-soft btn-sm" data-add-cat="${x.category_id}">${icon("plus", 14)} В кошницата</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-hist="${esc(x.product_id)}" data-chain="${esc(x.chain_name)}" data-cat="${x.category_id}" data-name="${esc(x.name)}">${icon("trend-up", 14)} История</button>
+            <button type="button" class="btn ${addedQty ? "btn-primary" : "btn-soft"} btn-sm" data-add-prod="${esc(x.product_id)}" data-add-chain="${esc(x.chain_name)}" data-add-cat="${x.category_id}" data-add-name="${esc(x.name)}">${icon(addedQty ? "check" : "plus", 14)} ${addedQty ? `Добавено ×${addedQty}` : "Добави"}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-hist="${esc(x.product_id)}" data-chain="${esc(x.chain_name)}" data-cat="${x.category_id}" data-item-key="${esc(pKey)}" data-name="${esc(x.name)}">${icon("trend-up", 14)} История</button>
           </div>
         </article>`;
       })
@@ -2016,64 +2673,145 @@
   function historySelection() {
     const h = rt.history;
     const v = rt.view;
-    const cats = state.items.map((i) => i.category_id);
-    let cat = h.category;
+    const keys = state.items.map((i) => i.item_key);
+    let itemKey = h.itemKey;
     let chain = h.chain;
+
     if (h.focus) {
-      cat = h.focus.category_id != null ? h.focus.category_id : cat;
+      itemKey =
+        h.focus.item_key ||
+        (h.focus.product_id != null
+          ? makeItemKey({
+              category_id: h.focus.category_id,
+              product_id: h.focus.product_id,
+              chain_name: h.focus.chain_name,
+            })
+          : h.focus.category_id != null
+            ? `c:${h.focus.category_id}`
+            : itemKey);
       chain = h.focus.chain_name;
     }
-    if (cat == null || (!cats.includes(cat) && !h.focus))
-      cat = cats.length ? cats[0] : null;
+
+    if (!itemKey || (!keys.includes(itemKey) && !h.focus)) {
+      itemKey = keys.length ? keys[0] : null;
+    }
+
+    const basketItem = itemKey ? findBasketItem(itemKey) : null;
+    const cat = h.focus
+      ? h.focus.category_id
+      : basketItem
+        ? basketItem.category_id
+        : null;
+
+    const byChain = tableMapForItem(v, itemKey, cat);
     const chainNames = v ? v.rk.map((r) => r.chain_name) : [];
-    if (!chain || (!chainNames.includes(chain) && !h.focus))
-      chain = v ? v.best.chain_name : null;
+
+    // Винаги включваме магазина на конкретно избрания продукт, дори да не е в пълната класация
+    if (
+      basketItem &&
+      isSpecificItem(basketItem) &&
+      basketItem.chain_name &&
+      !chainNames.includes(basketItem.chain_name)
+    ) {
+      chainNames.unshift(basketItem.chain_name);
+    }
+    if (
+      h.focus &&
+      h.focus.chain_name &&
+      !chainNames.includes(h.focus.chain_name)
+    ) {
+      chainNames.unshift(h.focus.chain_name);
+    }
+
+    if (!chain || !chainNames.includes(chain)) {
+      if (basketItem && isSpecificItem(basketItem) && basketItem.chain_name) {
+        chain = basketItem.chain_name;
+      } else if (v && v.best) {
+        chain = v.best.chain_name;
+      } else {
+        chain = chainNames[0] || null;
+      }
+    }
+
     let product = null;
-    if (h.focus) {
+    if (h.focus && h.focus.product_id != null) {
       product = {
-        product_id: h.focus.product_id,
+        product_id: Number(h.focus.product_id),
         name: h.focus.name,
         chain_name: h.focus.chain_name,
         category_id: h.focus.category_id,
       };
-    } else if (v && cat != null) {
-      const it = v.table.get(cat) && v.table.get(cat).get(chain);
-      if (it)
-        product = {
-          product_id: it.product_id,
-          name: it.product_name,
-          chain_name: chain,
-          category_id: cat,
-        };
+    } else if (
+      basketItem &&
+      isSpecificItem(basketItem) &&
+      (!basketItem.chain_name || basketItem.chain_name === chain)
+    ) {
+      product = {
+        product_id: Number(basketItem.product_id),
+        name: basketItem.product_name || catName(basketItem.category_id),
+        chain_name: basketItem.chain_name || chain,
+        category_id: basketItem.category_id,
+      };
+    } else if (byChain && chain && byChain.has(chain)) {
+      const it = byChain.get(chain);
+      product = {
+        product_id: Number(it.product_id),
+        name: it.product_name,
+        chain_name: chain,
+        category_id: it.category_id,
+      };
     }
-    return { cat, chain, product, cats, chainNames };
+
+    return {
+      itemKey,
+      basketItem,
+      cat,
+      chain,
+      product,
+      keys,
+      chainNames,
+      byChain,
+    };
   }
 
   function renderHistoryControls() {
     const sel = historySelection();
-    const v = rt.view;
     const h = rt.history;
     const catSel = $("#h-category");
-    const cats = sel.cats.slice();
-    if (sel.cat != null && !cats.includes(sel.cat)) cats.push(sel.cat);
-    catSel.innerHTML = cats.length
-      ? cats
+    const optionItems = state.items.map((it) => ({
+      key: it.item_key,
+      label: isSpecificItem(it)
+        ? `${it.product_name || catName(it.category_id)}${it.chain_name ? ` · ${displayChain(it.chain_name)}` : ""}`
+        : catName(it.category_id),
+    }));
+    if (sel.itemKey && !optionItems.some((o) => o.key === sel.itemKey)) {
+      const focusLabel =
+        h.focus && h.focus.name
+          ? `${h.focus.name}${h.focus.chain_name ? ` · ${displayChain(h.focus.chain_name)}` : ""} (извън кошницата)`
+          : `${catName(sel.cat)} (извън кошницата)`;
+      optionItems.push({ key: sel.itemKey, label: focusLabel });
+    }
+    catSel.innerHTML = optionItems.length
+      ? optionItems
           .map(
-            (id) =>
-              `<option value="${id}"${id === sel.cat ? " selected" : ""}>${esc(catName(id))}${sel.cats.includes(id) ? "" : " (извън кошницата)"}</option>`,
+            (o) =>
+              `<option value="${esc(o.key)}"${o.key === sel.itemKey ? " selected" : ""}>${esc(o.label)}</option>`,
           )
           .join("")
       : `<option value="">— няма продукти в кошницата —</option>`;
-    catSel.disabled = !cats.length;
+    catSel.disabled = !optionItems.length;
 
-    const names = sel.chainNames.slice();
-    if (h.focus && !names.includes(h.focus.chain_name))
-      names.push(h.focus.chain_name);
-    $("#h-chains").innerHTML = names
+    $("#h-chains").innerHTML = sel.chainNames
       .map((n) => {
+        const isPinnedChain = !!(
+          sel.basketItem &&
+          isSpecificItem(sel.basketItem) &&
+          sel.basketItem.chain_name === n
+        );
         const available =
-          (v && v.table.get(sel.cat) && v.table.get(sel.cat).has(n)) ||
-          (h.focus && h.focus.chain_name === n);
+          isPinnedChain ||
+          !!(sel.byChain && sel.byChain.has(n)) ||
+          !!(h.focus && h.focus.chain_name === n);
         return `<button type="button" class="chip ${n === sel.chain && h.view === "single" ? "on" : ""}" data-hchain="${esc(n)}"${available ? "" : " disabled"}${chainTitleAttr(n)}>${avatar(n)}<span>${esc(displayChain(n))}</span></button>`;
       })
       .join("");
@@ -2083,21 +2821,44 @@
         String(Number(b.dataset.range) === h.range),
       ),
     );
+    const hasMulti = !!(
+      (sel.byChain && sel.byChain.size > 0) ||
+      (sel.basketItem && isSpecificItem(sel.basketItem))
+    );
     $$("#h-view [data-hview]").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.hview === h.view));
-      if (b.dataset.hview === "all") b.disabled = !(v && v.table.get(sel.cat));
+      if (b.dataset.hview === "all") b.disabled = !hasMulti;
     });
   }
 
   function renderFocusNote(sel) {
     const el = $("#h-focus-note");
     const f = rt.history.focus;
-    if (!f || sel.cats.includes(f.category_id)) {
-      el.innerHTML = "";
+    if (f && !sel.keys.includes(sel.itemKey)) {
+      el.innerHTML = `<div class="focus-note"><span>${icon("info", 15)} Показан е избран продукт: <b>${esc(f.name)}</b> · ${esc(displayChain(f.chain_name))}</span>
+        <span class="chips">${
+          f.category_id != null && f.product_id != null
+            ? `<button type="button" class="btn btn-soft btn-sm" data-add-prod="${esc(f.product_id)}" data-add-chain="${esc(f.chain_name)}" data-add-cat="${f.category_id}" data-add-name="${esc(f.name)}">${icon("plus", 14)} Добави в кошницата</button>`
+            : ""
+        }<button type="button" class="btn btn-ghost btn-sm" data-clear-focus>Покажи моята кошница</button></span></div>`;
       return;
     }
-    el.innerHTML = `<div class="focus-note"><span>${icon("info", 15)} Показан е избран продукт: <b>${esc(f.name)}</b> · ${esc(displayChain(f.chain_name))}</span>
-      <span class="chips">${f.category_id != null ? `<button type="button" class="btn btn-soft btn-sm" data-add-cat="${f.category_id}">${icon("plus", 14)} Добави в кошницата</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-clear-focus>Покажи моята кошница</button></span></div>`;
+    if (
+      sel.product &&
+      sel.basketItem &&
+      isSpecificItem(sel.basketItem) &&
+      rt.history.view === "single"
+    ) {
+      const sameStore =
+        !sel.basketItem.chain_name || sel.basketItem.chain_name === sel.chain;
+      el.innerHTML = `<div class="focus-note"><span>${icon("info", 15)} ${
+        sameStore
+          ? `Конкретен продукт от кошницата: <b>${esc(sel.product.name)}</b> · ${esc(displayChain(sel.chain))} <span class="muted">(${esc(catName(sel.cat))})</span>`
+          : `Сравнение с най-евтиния продукт от „${esc(catName(sel.cat))}“ в <b>${esc(displayChain(sel.chain))}</b>: ${esc(sel.product.name)}`
+      }</span></div>`;
+      return;
+    }
+    el.innerHTML = "";
   }
 
   const shortDate = (iso) =>
@@ -2202,7 +2963,6 @@
     const token = ++rt.histToken;
     renderHistoryControls();
     const sel = historySelection();
-    const v = rt.view;
     const wrap = $("#h-chart-wrap");
     const empty = $("#h-empty");
     const stats = $("#h-stats");
@@ -2219,8 +2979,32 @@
       empty.hidden = false;
       empty.innerHTML = html;
     };
-    const allMode =
-      rt.history.view === "all" && v && sel.cat != null && v.table.get(sel.cat);
+
+    const allEntries = [];
+    if (rt.history.view === "all") {
+      const seenChains = new Set();
+      if (
+        sel.basketItem &&
+        isSpecificItem(sel.basketItem) &&
+        sel.basketItem.chain_name
+      ) {
+        seenChains.add(sel.basketItem.chain_name);
+        allEntries.push([
+          sel.basketItem.chain_name,
+          { product_id: Number(sel.basketItem.product_id) },
+        ]);
+      }
+      if (sel.byChain) {
+        sel.byChain.forEach((it, ch) => {
+          if (!seenChains.has(ch)) {
+            seenChains.add(ch);
+            allEntries.push([ch, it]);
+          }
+        });
+      }
+    }
+    const allMode = rt.history.view === "all" && allEntries.length > 0;
+
     if (!allMode && !sel.product) {
       showEmpty(
         state.items.length
@@ -2241,12 +3025,11 @@
 
     try {
       if (allMode) {
-        const entries = Array.from(v.table.get(sel.cat).entries());
-        const hs = await mapLimit(entries, 4, ([, it]) =>
+        const hs = await mapLimit(allEntries, 4, ([, it]) =>
           getHistory(it.product_id),
         );
         if (token !== rt.histToken) return;
-        const valid = entries
+        const valid = allEntries
           .map(([ch], i) => ({ chain: ch, h: hs[i] }))
           .filter((x) => x.h);
         if (!valid.length) {
@@ -2419,13 +3202,17 @@
   }
 
   function openHistory(t) {
+    const pid =
+      t.product_id != null && t.product_id !== "" ? Number(t.product_id) : null;
     rt.history.focus = {
-      product_id: t.product_id,
+      item_key: t.item_key || null,
+      product_id: pid,
       chain_name: t.chain_name,
       name: t.name,
       category_id: t.category_id,
     };
     rt.history.view = "single";
+    rt.history.itemKey = t.item_key || null;
     rt.history.category = t.category_id;
     rt.history.chain = t.chain_name;
     closeDrawer();
@@ -2433,7 +3220,19 @@
   }
 
   /* ───────────────────────── кошници: шаблони и запазени ───────────────────────── */
+  function updateTemplateModeUI() {
+    const cb = $("#template-auto-cheapest");
+    const sub = $("#template-mode-sub");
+    if (cb) cb.checked = !!state.template_auto_cheapest;
+    if (sub) {
+      sub.textContent = state.template_auto_cheapest
+        ? `Включено: при зареждане избира най-евтиния конкретен продукт и магазин в ${cityName()} за всяка категория.`
+        : "Изключено: добавя общи категории, за да сравняваш всички вериги равнопоставено.";
+    }
+  }
+
   function renderBasketsDialog() {
+    updateTemplateModeUI();
     const saved = state.saved;
     $("#saved-list").innerHTML = saved.length
       ? saved
@@ -2448,7 +3247,7 @@
     $("#template-grid").innerHTML = (rt.templates || [])
       .map(
         (t) =>
-          `<button type="button" class="template-card" data-template="${t.id}"><span class="tc-emoji">${t.emoji}</span><b>${esc(t.name)}</b><small>${esc(t.desc)}</small><small class="tc-count">${countLabel(t.items.length, "продукт", "продукта")}</small></button>`,
+          `<button type="button" class="template-card" data-template="${t.id}"${templateLoading ? " disabled" : ""}><span class="tc-emoji">${t.emoji}</span><b>${esc(t.name)}</b><small>${esc(t.desc)}</small><small class="tc-count">${countLabel(t.items.length, "продукт", "продукта")}</small><span class="tc-mode">${state.template_auto_cheapest ? "Най-евтин конкретен продукт" : "Общи категории"}</span></button>`,
       )
       .join("");
   }
@@ -2464,18 +3263,75 @@
     if (d.close) d.close();
     else d.removeAttribute("open");
   }
-  function loadTemplate(id) {
+  async function loadTemplate(id) {
+    if (templateLoading) return;
     const t = (rt.templates || []).find((x) => x.id === id);
     if (!t) return;
-    replaceBasket(clone(t.items), `Заредена кошница: ${t.name}`);
-    closeBaskets();
-    setTab("compare");
+
+    if (!state.template_auto_cheapest) {
+      replaceBasket(clone(t.items), `Заредена кошница: ${t.name}`);
+      closeBaskets();
+      setTab("compare");
+      return;
+    }
+
+    templateLoading = true;
+    renderBasketsDialog();
+    try {
+      const city = state.ekatte_code;
+      const rows = catalog.loaded ? catalog.rows : await getCityProducts(city);
+      if (!catalog.loaded && city === state.ekatte_code) {
+        populateCatalogFromRows(rows);
+      }
+      const specificItems = resolveTemplateItemsWithCheapest(t.items, rows);
+      replaceBasket(
+        specificItems,
+        `Заредена кошница: ${t.name} (най-евтини конкретни продукти)`,
+      );
+    } catch (err) {
+      console.error(err);
+      replaceBasket(
+        clone(t.items),
+        `Заредена кошница: ${t.name} (общи категории)`,
+      );
+      toast(
+        "Не успяхме да подберем конкретните продукти — заредени са общите категории.",
+        { type: "warn" },
+      );
+    } finally {
+      templateLoading = false;
+      closeBaskets();
+      setTab("compare");
+    }
   }
 
   /* ───────────────────────── споделяне, експорт ───────────────────────── */
   function shareUrl() {
     const base = location.href.split("#")[0];
-    return `${base}#b=${state.items.map((i) => `${i.category_id}.${i.qty}`).join(",")}&c=${encodeURIComponent(state.ekatte_code)}&p=${state.include_promos ? 1 : 0}`;
+    const params = new URLSearchParams();
+    params.set(
+      "b",
+      state.items
+        .map((i) =>
+          isSpecificItem(i)
+            ? `${i.category_id}.${i.qty}.${i.product_id}`
+            : `${i.category_id}.${i.qty}`,
+        )
+        .join(","),
+    );
+    const pinnedMeta = state.items.filter(isSpecificItem).map((i) => ({
+      c: i.category_id,
+      q: i.qty,
+      p: i.product_id,
+      n: i.product_name || "",
+      s: i.chain_name || "",
+    }));
+    if (pinnedMeta.length) {
+      params.set("sp", JSON.stringify(pinnedMeta));
+    }
+    params.set("c", state.ekatte_code);
+    params.set("p", state.include_promos ? "1" : "0");
+    return `${base}#${params.toString()}`;
   }
   async function shareBasket() {
     if (!state.items.length) {
@@ -2492,12 +3348,39 @@
     const raw = location.hash.replace(/^#/, "");
     if (!/(^|&)b=/.test(raw)) return;
     const p = new URLSearchParams(raw);
+    const metaByKey = new Map();
+    if (p.get("sp")) {
+      try {
+        const arr = JSON.parse(p.get("sp"));
+        if (Array.isArray(arr)) {
+          arr.forEach((m) => {
+            metaByKey.set(`${m.c}:${m.p}`, m);
+          });
+        }
+      } catch (_) {
+        /* ignore malformed sp */
+      }
+    }
     const items = [];
     (p.get("b") || "").split(",").forEach((tok) => {
-      const [id, q] = tok.split(".");
-      const cid = Number(id);
-      if (Number.isFinite(cid) && tok)
-        items.push({ category_id: cid, qty: parseInt(q || "1", 10) || 1 });
+      if (!tok) return;
+      const parts = tok.split(".");
+      const cid = Number(parts[0]);
+      const qty = parseInt(parts[1] || "1", 10) || 1;
+      const pid = parts[2] != null && parts[2] !== "" ? Number(parts[2]) : null;
+      if (!Number.isFinite(cid)) return;
+      if (pid != null && Number.isFinite(pid)) {
+        const m = metaByKey.get(`${cid}:${pid}`);
+        items.push({
+          category_id: cid,
+          qty,
+          product_id: pid,
+          product_name: (m && m.n) || null,
+          chain_name: (m && m.s) || null,
+        });
+      } else {
+        items.push({ category_id: cid, qty });
+      }
     });
     const clean = cleanItems(items);
     if (!clean.length) return;
@@ -2520,13 +3403,24 @@
     const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
     const num = (n) => Number(n).toFixed(2).replace(".", ",");
     const rows = [
-      ["Продукт", "Количество"].concat(cols.map(displayChain)).map(q).join(";"),
+      ["Продукт", "Категория", "Количество"]
+        .concat(cols.map(displayChain))
+        .map(q)
+        .join(";"),
     ];
     state.items.forEach((i) => {
-      const byChain = v.table.get(i.category_id);
+      const byChain = tableMapForItem(v, i.item_key, i.category_id);
       if (!byChain) return;
       rows.push(
-        [q(catName(i.category_id)), i.qty]
+        [
+          q(
+            isSpecificItem(i)
+              ? `${i.product_name || catName(i.category_id)}${i.chain_name ? ` (${displayChain(i.chain_name)})` : ""}`
+              : catName(i.category_id),
+          ),
+          q(catName(i.category_id)),
+          i.qty,
+        ]
           .concat(
             cols.map((c) =>
               byChain.get(c) ? num(byChain.get(c).line_total) : "",
@@ -2536,7 +3430,7 @@
       );
     });
     rows.push(
-      [q("ОБЩО"), ""].concat(v.rk.map((r) => num(r.total_cost))).join(";"),
+      [q("ОБЩО"), "", ""].concat(v.rk.map((r) => num(r.total_cost))).join(";"),
     );
     const blob = new Blob(["\ufeff" + rows.join("\r\n")], {
       type: "text/csv;charset=utf-8",
@@ -2608,6 +3502,7 @@
     if (budgetBox && state.budget) budgetBox.open = true;
     $("#deals-sort").value = rt.deals.sort;
     $("#deals-only-basket").checked = rt.deals.onlyBasket;
+    updateTemplateModeUI();
   }
 
   async function reconnect() {
@@ -2654,6 +3549,7 @@
     syncControls();
     renderBasket();
     rt.deals.loaded = false;
+    resetCatalogCache();
     toast("Няма връзка с API-то — показваме демо данни.", {
       type: "warn",
       action: { label: "Опитай пак", fn: reconnect },
@@ -2710,11 +3606,37 @@
         return loadTemplate(el.dataset.template);
       if ((el = t.closest("[data-hist]"))) {
         return openHistory({
+          item_key: el.dataset.itemKey || null,
           product_id: el.dataset.hist,
           chain_name: el.dataset.chain,
           name: el.dataset.name,
           category_id: el.dataset.cat ? Number(el.dataset.cat) : null,
         });
+      }
+      if ((el = t.closest("[data-pick-cat]"))) {
+        return openProductPicker(Number(el.dataset.pickCat));
+      }
+      if ((el = t.closest("button[data-add-prod]"))) {
+        addSpecificProduct({
+          product_id: Number(el.dataset.addProd),
+          chain_name: el.dataset.addChain,
+          category_id: Number(el.dataset.addCat),
+          name: el.dataset.addName,
+        });
+        if (state.tab === "history") drawHistory();
+        return;
+      }
+      if (
+        (el = t.closest("[data-offer-card]")) &&
+        !t.closest("button, a, input, select")
+      ) {
+        addSpecificProduct({
+          product_id: Number(el.dataset.addProd),
+          chain_name: el.dataset.addChain,
+          category_id: Number(el.dataset.addCat),
+          name: el.dataset.addName,
+        });
+        return;
       }
       if ((el = t.closest("[data-catalog-offers-toggle]"))) {
         const key = el.dataset.catalogOffersToggle;
@@ -2737,7 +3659,7 @@
       }
       if ((el = t.closest("[data-quick]")))
         return addCategory(Number(el.dataset.quick));
-      if ((el = t.closest("[data-add-cat]"))) {
+      if ((el = t.closest("button[data-add-cat]"))) {
         addCategory(Number(el.dataset.addCat));
         if (state.tab === "history") drawHistory();
         return;
@@ -2748,7 +3670,7 @@
       if (t.closest("[data-retry-catalog]")) return loadCatalog();
       if (t.closest("[data-retry-deals]")) return loadDeals();
       if ((el = t.closest("[data-remove-cat]")))
-        return removeItem(Number(el.dataset.removeCat));
+        return removeCategoryItems(Number(el.dataset.removeCat));
       if (t.closest("[data-focus-search]")) return focusSearch();
       if (t.closest("[data-clear-focus]")) {
         rt.history.focus = null;
@@ -2761,10 +3683,15 @@
     basketListEl.addEventListener("click", (e) => {
       const btn = e.target.closest("[data-act]");
       if (!btn) return;
-      const id = Number(btn.closest("[data-cat]").dataset.cat);
-      if (btn.dataset.act === "inc") changeQty(id, 1);
-      else if (btn.dataset.act === "dec") changeQty(id, -1);
-      else removeItem(id);
+      const li = btn.closest("[data-item-key]");
+      if (!li) return;
+      const key = li.dataset.itemKey;
+      const catId = Number(li.dataset.cat);
+      if (btn.dataset.act === "inc") changeQty(key, 1);
+      else if (btn.dataset.act === "dec") changeQty(key, -1);
+      else if (btn.dataset.act === "pick")
+        openProductPicker(catId, { replaceItemKey: key });
+      else removeItem(key);
     });
     basketListEl.addEventListener("focusin", (e) => {
       const inp = e.target.closest("[data-qty-input]");
@@ -2791,14 +3718,14 @@
       if (!digits) return;
       const n = parseInt(digits, 10);
       if (n >= 1 && n <= 99) {
-        const id = Number(inp.closest("[data-cat]").dataset.cat);
-        setQty(id, n, { live: true });
+        const key = inp.closest("[data-item-key]").dataset.itemKey;
+        setQty(key, n, { live: true });
       }
     });
     basketListEl.addEventListener("keydown", (e) => {
       const inp = e.target.closest("[data-qty-input]");
       if (!inp) return;
-      const id = Number(inp.closest("[data-cat]").dataset.cat);
+      const key = inp.closest("[data-item-key]").dataset.itemKey;
       if (e.key === "Enter") {
         e.preventDefault();
         inp.blur();
@@ -2807,30 +3734,30 @@
         e.stopPropagation();
         if (inp.dataset.prev) {
           inp.value = inp.dataset.prev;
-          setQty(id, inp.dataset.prev, { live: true });
+          setQty(key, inp.dataset.prev, { live: true });
         }
         inp.blur();
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         const next = clamp((parseInt(inp.value, 10) || 0) + 1, 1, 99);
         inp.value = String(next);
-        setQty(id, next, { live: true });
+        setQty(key, next, { live: true });
         inp.select();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         const next = clamp((parseInt(inp.value, 10) || 2) - 1, 1, 99);
         inp.value = String(next);
-        setQty(id, next, { live: true });
+        setQty(key, next, { live: true });
         inp.select();
       }
     });
     basketListEl.addEventListener("focusout", (e) => {
       const inp = e.target.closest("[data-qty-input]");
       if (!inp) return;
-      const li = inp.closest("[data-cat]");
+      const li = inp.closest("[data-item-key]");
       if (!li) return;
-      const id = Number(li.dataset.cat);
-      const it = state.items.find((i) => i.category_id === id);
+      const key = li.dataset.itemKey;
+      const it = findBasketItem(key);
       if (!it) return;
       const digits = inp.value.replace(/\D+/g, "");
       if (!digits) {
@@ -2839,18 +3766,19 @@
       }
       const n = parseInt(digits, 10);
       if (n === 0) {
-        removeItem(id);
+        removeItem(key);
         return;
       }
       const clamped = clamp(n, 1, 99);
       inp.value = String(clamped);
       if (it.qty !== clamped) {
-        setQty(id, clamped, { warnMax: true });
+        setQty(key, clamped, { warnMax: true });
       }
     });
     $("#promo-toggle").addEventListener("change", (e) => {
       state.include_promos = e.target.checked;
       saveState();
+      if (state.tab === "catalog" && catalog.loaded) renderCatalog();
       scheduleRefresh(0);
     });
     let lastBudgetClampToast = 0;
@@ -3059,7 +3987,10 @@
     /* история */
     $("#h-category").addEventListener("change", (e) => {
       rt.history.focus = null;
-      rt.history.category = Number(e.target.value);
+      rt.history.itemKey = e.target.value || null;
+      const bi = rt.history.itemKey ? findBasketItem(rt.history.itemKey) : null;
+      rt.history.category = bi ? bi.category_id : null;
+      rt.history.chain = bi && bi.chain_name ? bi.chain_name : null;
       drawHistory();
     });
     $("#h-chains").addEventListener("click", (e) => {
@@ -3085,10 +4016,15 @@
       drawHistory();
     });
 
-    /* диалог */
+    /* диалог: кошници */
     $("#dialog-close").addEventListener("click", closeBaskets);
     $("#baskets-dialog").addEventListener("click", (e) => {
       if (e.target === e.currentTarget) closeBaskets();
+    });
+    $("#template-auto-cheapest").addEventListener("change", (e) => {
+      state.template_auto_cheapest = e.target.checked;
+      saveState();
+      renderBasketsDialog();
     });
     $("#save-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -3134,6 +4070,55 @@
       }
     });
 
+    /* диалог: избор на конкретен продукт и магазин */
+    $("#picker-close").addEventListener("click", closeProductPicker);
+    $("#product-picker-dialog").addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) return closeProductPicker();
+      if (e.target.closest("[data-picker-choose-general]")) {
+        if (picker.replaceItemKey) {
+          replaceItemSelection(picker.replaceItemKey, {
+            category_id: picker.categoryId,
+            product_id: null,
+          });
+        } else {
+          addCategory(picker.categoryId);
+        }
+        closeProductPicker();
+        return;
+      }
+      const btn = e.target.closest("[data-picker-pick-prod]");
+      if (!btn) return;
+      const picked = {
+        category_id: picker.categoryId,
+        product_id: Number(btn.dataset.pickerPickProd),
+        chain_name: btn.dataset.pickerPickChain,
+        name: btn.dataset.pickerPickName,
+      };
+      if (picker.replaceItemKey) {
+        replaceItemSelection(picker.replaceItemKey, picked);
+        closeProductPicker();
+      } else {
+        addSpecificProduct(picked);
+        renderProductPicker();
+      }
+    });
+    let pickerTimer = null;
+    $("#picker-q").addEventListener("input", (e) => {
+      clearTimeout(pickerTimer);
+      pickerTimer = setTimeout(() => {
+        picker.query = e.target.value.trim();
+        renderProductPicker();
+      }, 160);
+    });
+    $("#picker-chain").addEventListener("change", (e) => {
+      picker.chain = e.target.value;
+      renderProductPicker();
+    });
+    $("#picker-sort").addEventListener("change", (e) => {
+      picker.sort = e.target.value;
+      renderProductPicker();
+    });
+
     /* клавиатура */
     document.addEventListener("keydown", (e) => {
       const tag = (e.target.tagName || "").toUpperCase();
@@ -3173,13 +4158,18 @@
       }, 140);
     });
     const addInput = $("#add-input");
-    createCombo({
+    addComboRef = createCombo({
       input: addInput,
       list: $("#add-list"),
       keepOpen: true,
+      onFocus: warmCityProductsForSearch,
       getOptions: categoryOptions,
       onPick: (o) => {
-        addCategory(o.value.id, 1, { silent: true });
+        if (o.kind === "product") {
+          addSpecificProduct(o.value, 1, { silent: false });
+        } else {
+          addCategory(o.value.id, 1, { silent: true });
+        }
         addInput.value = "";
       },
     });

@@ -1,6 +1,6 @@
 /* ==========================================================================
    core.js — състояние, слой за данни (live API + демо), нормализация на вериги,
-   динамично разпознаване на категории и аналитика.
+   динамично разпознаване на категории, конкретни продукти и аналитика.
    Няма DOM код. Излага всичко през window.SB.
    ========================================================================== */
 (() => {
@@ -61,6 +61,32 @@
     return out;
   }
 
+  /* ───────────────────────── ключове за елементи в кошницата ───────────────────────── */
+  function makeItemKey(item) {
+    if (!item) return "";
+    const pid =
+      item.product_id != null &&
+      item.product_id !== "" &&
+      Number.isFinite(Number(item.product_id))
+        ? Number(item.product_id)
+        : null;
+    const chain = item.chain_name ? String(item.chain_name).trim() : "";
+    if (pid != null) {
+      return chain ? `p:${pid}@${chain}` : `p:${pid}`;
+    }
+    const catId = Number(item.category_id);
+    if (Number.isFinite(catId)) return `c:${catId}`;
+    return item.item_key ? String(item.item_key) : "";
+  }
+
+  function isSpecificItem(item) {
+    return !!(
+      item &&
+      item.product_id != null &&
+      Number.isFinite(Number(item.product_id))
+    );
+  }
+
   /* ───────────────────────── чисти имена и уникални цветове на вериги ───────────────────────── */
   const wordRe = (pattern) =>
     new RegExp(
@@ -114,26 +140,25 @@
     { re: wordRe("хелиос|helios"), name: "Хелиос", color: "#b45309" },
   ];
 
-  // 18 висококонтрастни, ясно различими цвята за графики и аватари
   const CHART_PALETTE = [
-    "#0284c7", // sky blue
-    "#dc2626", // crimson red
-    "#059669", // emerald
-    "#d97706", // amber
-    "#7c3aed", // violet
-    "#e11d48", // rose
-    "#0d9488", // teal
-    "#ea580c", // orange
-    "#2563eb", // royal blue
-    "#65a30d", // lime
-    "#c026d3", // fuchsia
-    "#0891b2", // cyan
-    "#4f46e5", // indigo
-    "#b45309", // ochre
-    "#db2777", // pink
-    "#15803d", // forest green
-    "#9333ea", // purple
-    "#475569", // slate
+    "#0284c7",
+    "#dc2626",
+    "#059669",
+    "#d97706",
+    "#7c3aed",
+    "#e11d48",
+    "#0d9488",
+    "#ea580c",
+    "#2563eb",
+    "#65a30d",
+    "#c026d3",
+    "#0891b2",
+    "#4f46e5",
+    "#b45309",
+    "#db2777",
+    "#15803d",
+    "#9333ea",
+    "#475569",
   ];
 
   const LEGAL_SUFFIX_RE = stripWordRe(
@@ -149,7 +174,7 @@
           /^[A-ZА-Я]{2,3}$/.test(w) &&
           !/^(НА|ЗА|ОТ|ДО|ПО|ВЪВ|СЪС)$/.test(w)
         ) {
-          return w; // кратки абревиатури като CBA, KAM, DM
+          return w;
         }
         return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
       })
@@ -159,7 +184,6 @@
   function extractBaseBrand(raw) {
     const s = String(raw || "").trim();
     if (!s) return "";
-    // В демо режим пазим кратките имена като "Billa", "Lidl" и т.н.
     if (rt.mode === "demo" && s.length <= 16 && !/[()]/.test(s)) return s;
 
     for (const b of KNOWN_BRANDS) {
@@ -219,10 +243,8 @@
     });
     rt.chainDisplay = displayMap;
 
-    // Уникални цветове без повторения
     const used = new Set();
     const colorMap = new Map();
-    // Първо пас: известни брандове
     all.forEach((raw) => {
       for (const b of KNOWN_BRANDS) {
         if (b.color && b.re.test(raw) && !used.has(b.color)) {
@@ -232,7 +254,6 @@
         }
       }
     });
-    // Втори пас: останалите получават неизползвани цветове от палитрата
     let palIdx = 0;
     let extraIdx = 0;
     all.forEach((raw) => {
@@ -245,7 +266,6 @@
         colorMap.set(raw, col);
         used.add(col);
       } else {
-        // Golden-angle HSL за >18 вериги — гарантирано различни
         const hue = Math.round((extraIdx++ * 137.508 + 25) % 360);
         colorMap.set(raw, `hsl(${hue}, 70%, 44%)`);
       }
@@ -265,7 +285,6 @@
   function chainColor(raw) {
     const key = String(raw || "");
     if (rt.chainColors.has(key)) return rt.chainColors.get(key);
-    // Регистрираме динамично нов цвят без да дублираме вече заети
     const used = new Set(rt.chainColors.values());
     for (const b of KNOWN_BRANDS) {
       if (b.color && b.re.test(key) && !used.has(b.color)) {
@@ -682,9 +701,7 @@
 
         let score = 100 - mIdx * 20;
         if (m.all && m.all.length && hay.startsWith(m.all[0])) score += 18;
-        // Предпочитаме по-кратки, стандартни ежедневни категории
         score -= Math.min(40, c.name.length * 0.45);
-        // Леко предимство за 1 кг / 1 л / 10 бр.
         if (
           wordRe("1\\s*(?:кг|л)|10\\s*бр|400\\s*г|500\\s*г|650\\s*г").test(
             c.name,
@@ -709,7 +726,14 @@
       const id = resolveStapleId(key, used);
       if (id != null && !used.has(id)) {
         used.add(id);
-        out.push({ category_id: id, qty });
+        out.push({
+          item_key: `c:${id}`,
+          category_id: id,
+          qty,
+          product_id: null,
+          product_name: null,
+          chain_name: null,
+        });
       }
     }
     return out;
@@ -718,11 +742,17 @@
   function resolveDefaultItems() {
     const items = resolveEntries(DEFAULT_KEYS);
     if (items.length >= 2) return items;
-    // Краен резерв: първите 4 категории, без оцет/подправки
     return rt.meta.categories
       .filter((c) => !wordRe("оцет|сол|черен пипер").test(c.name))
       .slice(0, 4)
-      .map((c) => ({ category_id: c.id, qty: 1 }));
+      .map((c) => ({
+        item_key: `c:${c.id}`,
+        category_id: c.id,
+        qty: 1,
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      }));
   }
 
   function resolvePopularIds() {
@@ -748,16 +778,104 @@
     })).filter((t) => t.items.length >= 2);
   }
 
+  /**
+   * За готова кошница: ако опцията за автоматичен най-евтин конкретен продукт е включена,
+   * намира най-евтиния конкретен артикул (и магазина му) за всяка категория в текущия град.
+   */
+  function resolveTemplateItemsWithCheapest(templateItems, cityProducts) {
+    const byCat = new Map();
+    (cityProducts || []).forEach((p) => {
+      const cid = Number(p.category_id);
+      if (!Number.isFinite(cid)) return;
+      if (!byCat.has(cid)) byCat.set(cid, []);
+      byCat.get(cid).push(p);
+    });
+
+    const priceOf = (p) => {
+      const reg = Number(p.regular_price) || 0;
+      const eff = p.effective_price != null ? Number(p.effective_price) : reg;
+      return state.include_promos ? eff : reg;
+    };
+
+    return (templateItems || []).map((item) => {
+      const cid = Number(item.category_id);
+      const qty = clamp(Math.round(Number(item.qty) || 1), 1, 99);
+      const candidates = byCat.get(cid);
+      if (!candidates || !candidates.length) {
+        return {
+          item_key: `c:${cid}`,
+          category_id: cid,
+          qty,
+          product_id: null,
+          product_name: null,
+          chain_name: null,
+        };
+      }
+      let best = candidates[0];
+      let bestPrice = priceOf(best);
+      for (let i = 1; i < candidates.length; i++) {
+        const pr = priceOf(candidates[i]);
+        if (pr < bestPrice) {
+          best = candidates[i];
+          bestPrice = pr;
+        }
+      }
+      const pid = Number(best.product_id);
+      const chain = best.chain_name ? String(best.chain_name) : null;
+      return {
+        item_key: makeItemKey({
+          category_id: cid,
+          product_id: pid,
+          chain_name: chain,
+        }),
+        category_id: cid,
+        qty,
+        product_id: pid,
+        product_name: String(best.name || ""),
+        chain_name: chain,
+      };
+    });
+  }
+
   /* ───────────────────────── persistent state ───────────────────────── */
   const DEMO_DEFAULT_IDS = [12, 20, 1, 18];
   const DEFAULTS = {
     ekatte_code: "68134",
     include_promos: true,
+    template_auto_cheapest: false,
     items: [
-      { category_id: 12, qty: 2 },
-      { category_id: 20, qty: 1 },
-      { category_id: 1, qty: 1 },
-      { category_id: 18, qty: 1 },
+      {
+        item_key: "c:12",
+        category_id: 12,
+        qty: 2,
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      },
+      {
+        item_key: "c:20",
+        category_id: 20,
+        qty: 1,
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      },
+      {
+        item_key: "c:1",
+        category_id: 1,
+        qty: 1,
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      },
+      {
+        item_key: "c:18",
+        category_id: 18,
+        qty: 1,
+        product_id: null,
+        product_name: null,
+        chain_name: null,
+      },
     ],
     budget: null,
     excluded_chains: [],
@@ -782,11 +900,35 @@
     const seen = new Set();
     const out = [];
     arr.forEach((i) => {
-      const id = Number(i && i.category_id);
+      const catId = Number(i && i.category_id);
       const qty = Math.round(Number(i && i.qty));
-      if (!Number.isFinite(id) || !(qty > 0) || seen.has(id)) return;
-      seen.add(id);
-      out.push({ category_id: id, qty: clamp(qty, 1, 99) });
+      if (!Number.isFinite(catId) || !(qty > 0)) return;
+      const pid =
+        i &&
+        i.product_id != null &&
+        i.product_id !== "" &&
+        Number.isFinite(Number(i.product_id))
+          ? Number(i.product_id)
+          : null;
+      const chainName =
+        i && i.chain_name ? String(i.chain_name).trim() || null : null;
+      const productName =
+        i && i.product_name ? String(i.product_name).trim() || null : null;
+      const key = makeItemKey({
+        category_id: catId,
+        product_id: pid,
+        chain_name: chainName,
+      });
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        item_key: key,
+        category_id: catId,
+        qty: clamp(qty, 1, 99),
+        product_id: pid,
+        product_name: pid != null ? productName : null,
+        chain_name: pid != null ? chainName : null,
+      });
     });
     return out;
   }
@@ -795,7 +937,8 @@
     if (!Array.isArray(items) || items.length !== DEMO_DEFAULT_IDS.length)
       return false;
     return items.every(
-      (it, idx) => Number(it.category_id) === DEMO_DEFAULT_IDS[idx],
+      (it, idx) =>
+        !isSpecificItem(it) && Number(it.category_id) === DEMO_DEFAULT_IDS[idx],
     );
   }
 
@@ -823,6 +966,7 @@
     );
     st.ekatte_code = String(st.ekatte_code || DEFAULTS.ekatte_code);
     st.include_promos = st.include_promos !== false;
+    st.template_auto_cheapest = !!st.template_auto_cheapest;
     st.items =
       saved && Array.isArray(saved.items)
         ? cleanItems(saved.items)
@@ -836,9 +980,14 @@
       ? st.tab
       : "compare";
     st.checked = st.checked && typeof st.checked === "object" ? st.checked : {};
-    st.saved = Array.isArray(st.saved) ? st.saved.slice(0, 20) : [];
+    st.saved = Array.isArray(st.saved)
+      ? st.saved.slice(0, 20).map((b) => ({
+          ...b,
+          items: cleanItems(b && b.items),
+        }))
+      : [];
     if (!saved || (fromLegacy && isLegacyDemoDefault(st.items))) {
-      st.seededMode = null; // ще се инициализира спрямо реалните категории
+      st.seededMode = null;
     } else if (!st.seededMode) {
       st.seededMode = "custom";
     }
@@ -880,6 +1029,7 @@
     prevBest: null,
 
     histories: new Map(),
+    cityProductsCache: new Map(),
 
     rankView: "rank",
     openChains: new Set(),
@@ -902,6 +1052,7 @@
       token: 0,
     },
     history: {
+      itemKey: null,
       category: null,
       chain: null,
       range: 30,
@@ -990,19 +1141,40 @@
         chain_name: String(r.chain_name),
         total_cost: Number(r.total_cost) || 0,
         total_promo_savings: Number(r.total_promo_savings) || 0,
-        matched_items: (r.matched_items || []).map((it) => ({
-          category_id: Number(it.category_id),
-          product_id: it.product_id,
-          product_name: String(it.product_name || ""),
-          qty: Number(it.qty) || 1,
-          unit_regular_price: Number(it.unit_regular_price) || 0,
-          unit_promo_price:
-            it.unit_promo_price == null ? null : Number(it.unit_promo_price),
-          line_total: Number(it.line_total) || 0,
-        })),
+        matched_items: (r.matched_items || []).map((it) => {
+          const catId = Number(it.category_id);
+          const reqPid =
+            it.requested_product_id == null
+              ? null
+              : Number(it.requested_product_id);
+          const reqChain = it.requested_chain_name
+            ? String(it.requested_chain_name)
+            : null;
+          const itemKey =
+            it.item_key ||
+            makeItemKey({
+              category_id: catId,
+              product_id: reqPid,
+              chain_name: reqChain,
+            });
+          return {
+            item_key: itemKey,
+            category_id: catId,
+            product_id: it.product_id,
+            product_name: String(it.product_name || ""),
+            qty: Number(it.qty) || 1,
+            unit_regular_price: Number(it.unit_regular_price) || 0,
+            unit_promo_price:
+              it.unit_promo_price == null ? null : Number(it.unit_promo_price),
+            line_total: Number(it.line_total) || 0,
+            match_type: String(it.match_type || "category_cheapest"),
+            requested_product_id: reqPid,
+            requested_chain_name: reqChain,
+          };
+        }),
       }))
       .sort((a, b) => a.total_cost - b.total_cost);
-    // Уверяваме се, че всички вериги от резултатите имат уникални цветове и чисти имена
+
     const missingFromVisuals = rankings.some(
       (r) => !rt.chainColors.has(r.chain_name),
     );
@@ -1018,7 +1190,7 @@
     const reg = Number(p.regular_price) || 0;
     const promo = p.promo_price == null ? null : Number(p.promo_price);
     return {
-      product_id: p.product_id,
+      product_id: Number(p.product_id),
       name: String(p.name || ""),
       chain_name: String(p.chain_name || ""),
       category_id: Number(p.category_id),
@@ -1055,6 +1227,119 @@
           ? h.fake_discount_warning
           : DEMO.detectFake(h.dates, reg, pro),
     };
+  }
+
+  /* ───────────────────────── Демо оптимизация (1:1 с crud.optimize_basket) ───────────────────────── */
+  function optimizeDemo(payload) {
+    const items = payload.items || [];
+    if (!items.length) {
+      return { ekatte_code: payload.ekatte_code, rankings: [] };
+    }
+    const allProducts = DEMO.products({
+      ekatte_code: payload.ekatte_code,
+    }).map(normProduct);
+
+    const chainsData = new Map();
+    allProducts.forEach((p) => {
+      if (!chainsData.has(p.chain_name)) chainsData.set(p.chain_name, []);
+      chainsData.get(p.chain_name).push(p);
+    });
+
+    const priceOf = (p) =>
+      payload.include_promos && p.promo_price != null
+        ? p.promo_price
+        : p.regular_price;
+
+    const r2 = (n) => Math.round(n * 100) / 100;
+    const rankings = [];
+
+    chainsData.forEach((chainProducts, chainName) => {
+      const byCat = new Map();
+      const byProd = new Map();
+      chainProducts.forEach((p) => {
+        if (!byCat.has(p.category_id)) byCat.set(p.category_id, []);
+        byCat.get(p.category_id).push(p);
+        if (!byProd.has(p.product_id)) byProd.set(p.product_id, []);
+        byProd.get(p.product_id).push(p);
+      });
+
+      let totalCost = 0;
+      let totalSavings = 0;
+      const matchedItems = [];
+      let complete = true;
+
+      for (const reqItem of items) {
+        const catId = Number(reqItem.category_id);
+        const qty = Number(reqItem.qty) || 1;
+        const pinnedPid =
+          reqItem.product_id != null ? Number(reqItem.product_id) : null;
+        const pinnedChain = reqItem.chain_name || null;
+
+        let chosen = null;
+        let matchType = "category_cheapest";
+
+        if (
+          pinnedPid != null &&
+          (pinnedChain == null || pinnedChain === chainName)
+        ) {
+          const exactList = byProd.get(pinnedPid);
+          if (exactList && exactList.length) {
+            chosen = exactList.reduce((a, b) =>
+              priceOf(b) < priceOf(a) ? b : a,
+            );
+            matchType = "exact_product";
+          }
+        }
+
+        if (!chosen) {
+          const catList = byCat.get(catId);
+          if (!catList || !catList.length) {
+            complete = false;
+            break;
+          }
+          chosen = catList.reduce((a, b) => (priceOf(b) < priceOf(a) ? b : a));
+          matchType =
+            pinnedPid != null ? "category_vs_specific" : "category_cheapest";
+        }
+
+        const unit = priceOf(chosen);
+        const lineTotal = unit * qty;
+        const savings = (chosen.regular_price - unit) * qty;
+        totalCost += lineTotal;
+        totalSavings += savings;
+
+        matchedItems.push({
+          category_id: catId,
+          product_id: chosen.product_id,
+          product_name: chosen.name,
+          qty,
+          unit_regular_price: chosen.regular_price,
+          unit_promo_price: chosen.promo_price,
+          line_total: r2(lineTotal),
+          item_key:
+            reqItem.item_key ||
+            makeItemKey({
+              category_id: catId,
+              product_id: pinnedPid,
+              chain_name: pinnedChain,
+            }),
+          match_type: matchType,
+          requested_product_id: pinnedPid,
+          requested_chain_name: pinnedChain,
+        });
+      }
+
+      if (!complete || !matchedItems.length) return;
+      rankings.push({
+        chain_name: chainName,
+        total_cost: r2(totalCost),
+        total_promo_savings: r2(totalSavings),
+        matched_items: matchedItems,
+      });
+    });
+
+    rankings.sort((a, b) => a.total_cost - b.total_cost);
+    return { ekatte_code: payload.ekatte_code, rankings };
   }
 
   /* ───────────────────────── HTTP + слой за данни ───────────────────────── */
@@ -1098,13 +1383,15 @@
       items: state.items.map((i) => ({
         category_id: i.category_id,
         qty: i.qty,
+        product_id: i.product_id != null ? Number(i.product_id) : null,
+        chain_name: i.chain_name || null,
+        item_key: i.item_key || makeItemKey(i),
       })),
     };
   }
 
   function sanitizeState(opts = {}) {
     let changed = false;
-    // Ако все още сме на фабрична кошница от друг режим (или първо зареждане), подбираме смислени основни продукти
     if (
       opts.items &&
       state.seededMode !== "custom" &&
@@ -1118,7 +1405,9 @@
       }
     } else if (opts.items) {
       const before = state.items.length;
-      state.items = state.items.filter((i) => rt.catById.has(i.category_id));
+      state.items = cleanItems(
+        state.items.filter((i) => rt.catById.has(i.category_id)),
+      );
       if (state.items.length !== before) changed = true;
     }
 
@@ -1135,11 +1424,16 @@
     return changed;
   }
 
+  function clearCityProductsCache() {
+    rt.cityProductsCache.clear();
+  }
+
   function useDemo(offline) {
     rt.mode = "demo";
     rt.offline = !!offline;
     applyMeta(demoMeta());
     rt.histories.clear();
+    rt.cityProductsCache.clear();
   }
 
   function goOffline(err) {
@@ -1163,6 +1457,7 @@
       rt.offline = false;
       applyMeta(meta);
       rt.histories.clear();
+      rt.cityProductsCache.clear();
       return true;
     } catch (e) {
       console.info("[SmartBasket] Няма връзка с API:", e && e.message);
@@ -1189,7 +1484,7 @@
           goOffline(e);
         }
       }
-      return DEMO.optimize(buildPayload());
+      return optimizeDemo(buildPayload());
     },
 
     async products(params) {
@@ -1229,7 +1524,6 @@
           return normHistory(raw);
         } catch (e) {
           if (e && e.status === 404) return null;
-          // Бавна или неуспешна заявка за история не трябва да изключва целия Live режим
           console.warn(
             "[SmartBasket] Историята не се зареди за продукт",
             productId,
@@ -1241,6 +1535,18 @@
       return normHistory(DEMO.history(productId, state.ekatte_code));
     },
   };
+
+  function getCityProducts(ekatteCode = state.ekatte_code) {
+    const key = `${rt.mode}|${ekatteCode}`;
+    if (!rt.cityProductsCache.has(key)) {
+      const p = Data.products({ ekatte_code: ekatteCode }).catch((err) => {
+        rt.cityProductsCache.delete(key);
+        throw err;
+      });
+      rt.cityProductsCache.set(key, p);
+    }
+    return rt.cityProductsCache.get(key);
+  }
 
   function getHistory(productId) {
     const key = `${rt.mode}|${state.ekatte_code}|${productId}`;
@@ -1266,14 +1572,21 @@
     return rt.result.rankings.filter((r) => !ex.has(r.chain_name));
   }
 
-  /** category -> Map(chain -> item) */
+  /** item_key -> Map(chain -> item) */
   function buildTable(rk) {
     const table = new Map();
     rk.forEach((r) =>
       r.matched_items.forEach((it) => {
-        if (!table.has(it.category_id)) table.set(it.category_id, new Map());
+        const key =
+          it.item_key ||
+          makeItemKey({
+            category_id: it.category_id,
+            product_id: it.requested_product_id,
+            chain_name: it.requested_chain_name,
+          });
+        if (!table.has(key)) table.set(key, new Map());
         table
-          .get(it.category_id)
+          .get(key)
           .set(r.chain_name, Object.assign({ chain: r.chain_name }, it));
       }),
     );
@@ -1300,7 +1613,7 @@
     const per = new Map();
     let total = 0;
     state.items.forEach((basketItem) => {
-      const byChain = table.get(basketItem.category_id);
+      const byChain = table.get(basketItem.item_key);
       if (!byChain) return;
       let best = null;
       chains.forEach((ch) => {
@@ -1333,8 +1646,8 @@
     return best;
   }
 
-  function cheapestFor(table, catId) {
-    const byChain = table.get(catId);
+  function cheapestFor(table, itemKey) {
+    const byChain = table.get(itemKey);
     if (!byChain) return null;
     let best = null;
     byChain.forEach((it) => {
@@ -1497,6 +1810,7 @@
       if (!(then > 0) || !(now > 0)) return;
       if (span > maxSpanDays) maxSpanDays = span;
       rows.push({
+        item_key: it.item_key,
         name: it.product_name,
         category_id: it.category_id,
         product_id: it.product_id,
@@ -1546,14 +1860,13 @@
   }
 
   function computeMarketTrend(view, histByProd) {
-    // За всяка категория в кошницата усредняваме базовата цена по всички видими вериги с история (>= 2 дни)
     const rows = [];
     const catSeries = [];
     let maxSpanDays = 0;
     let hasSingleDay = false;
 
     state.items.forEach((bItem) => {
-      const byChain = view.table.get(bItem.category_id);
+      const byChain = view.table.get(bItem.item_key);
       if (!byChain) return;
       const chainEntries = [];
       byChain.forEach((it) => {
@@ -1601,7 +1914,9 @@
         rt.knownCats.get(bItem.category_id);
       const cheapest = chainEntries[0].it;
       rows.push({
-        name: catObj ? catObj.name : cheapest.product_name,
+        item_key: bItem.item_key,
+        name:
+          bItem.product_name || (catObj ? catObj.name : cheapest.product_name),
         category_id: bItem.category_id,
         product_id: cheapest.product_id,
         chain_name: cheapest.chain,
@@ -1663,10 +1978,13 @@
     plural,
     fmtNum,
     mapLimit,
+    makeItemKey,
+    isSpecificItem,
     displayChain,
     chainColor,
     smartShortName,
     resolveDefaultItems,
+    resolveTemplateItemsWithCheapest,
     state,
     saveState,
     cleanBudget,
@@ -1678,9 +1996,11 @@
     demoMeta,
     applyMeta,
     sanitizeState,
+    clearCityProductsCache,
     useDemo,
     connect,
     Data,
+    getCityProducts,
     getHistory,
     buildPayload,
     hasPromo,

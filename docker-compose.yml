@@ -1,14 +1,42 @@
 services:
+  db:
+    image: postgres:18
+    container_name: grocery_db
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-grocery_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-grocery_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-grocery_tracker}
+    ports:
+      - "5432:5432"
+    volumes:
+      - grocery_postgres_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-grocery_user} -d ${POSTGRES_DB:-grocery_tracker}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   api:
     build: ./backend
     container_name: grocery_api
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-grocery_user}:${POSTGRES_PASSWORD:-grocery_pass}@db:5432/${POSTGRES_DB:-grocery_tracker}
     volumes:
       - ./backend:/grocery-tracker-app
     ports:
       - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
 
   web:
     image: nginx:alpine
@@ -20,3 +48,6 @@ services:
       - "3000:80"
     depends_on:
       - api
+
+volumes:
+  grocery_postgres_data:

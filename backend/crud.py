@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from models import Category, PriceRecord, Product, Settlement
 from schemas import BasketOptimizeRequest
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 
@@ -70,10 +70,6 @@ def get_products(
     if promo_only:
         ranked_products = ranked_products.where(PriceRecord.promo_price.isnot(None))
 
-    # A retailer product can have one price record per physical store address.
-    # Keep every distinct product/chain offer, but represent it once using the
-    # cheapest current location in the selected city. This avoids sending
-    # hundreds of thousands of duplicate-location rows to the catalog.
     ranked = ranked_products.subquery()
     statement = (
         select(
@@ -95,13 +91,23 @@ def get_products(
 
 
 def optimize_basket(db: Session, payload: BasketOptimizeRequest):
-    req_q = {item.category_id: item.qty for item in payload.items}
+    if not payload.items:
+        return {"ekatte_code": payload.ekatte_code, "rankings": []}
+
+    requested_cat_ids = {item.category_id for item in payload.items}
+    requested_prod_ids = {
+        item.product_id for item in payload.items if item.product_id is not None
+    }
 
     latest_date_subq = (
         select(func.max(PriceRecord.date))
         .where(PriceRecord.ekatte_code == payload.ekatte_code)
         .scalar_subquery()
     )
+
+    filter_cond = Product.category_id.in_(requested_cat_ids)
+    if requested_prod_ids:
+        filter_cond = or_(filter_cond, Product.id.in_(requested_prod_ids))
 
     statement = (
         select(
@@ -116,7 +122,7 @@ def optimize_basket(db: Session, payload: BasketOptimizeRequest):
         .join(PriceRecord, Product.id == PriceRecord.product_id)
         .where(PriceRecord.ekatte_code == payload.ekatte_code)
         .where(PriceRecord.date == latest_date_subq)
-        .where(Product.category_id.in_(req_q.keys()))
+        .where(filter_cond)
     )
 
     records = db.execute(statement).mappings().all()
@@ -125,32 +131,63 @@ def optimize_basket(db: Session, payload: BasketOptimizeRequest):
     for r in records:
         chains_data[r.chain_name].append(r)
 
+    price_key = (
+        (lambda x: x.effective_price)
+        if payload.include_promos
+        else (lambda x: x.regular_price)
+    )
+
     rankings = []
 
     for chain_name, items in chains_data.items():
+        categories_in_chain = defaultdict(list)
+        products_in_chain = defaultdict(list)
+        for item in items:
+            categories_in_chain[item.category_id].append(item)
+            products_in_chain[item.product_id].append(item)
+
         total_cost = 0.0
         total_savings = 0.0
         matched_items = []
+        complete = True
 
-        categories_in_chain = defaultdict(list)
-        for item in items:
-            categories_in_chain[item.category_id].append(item)
+        for req_item in payload.items:
+            cat_id = req_item.category_id
+            qty = req_item.qty
+            pinned_pid = req_item.product_id
+            pinned_chain = req_item.chain_name
 
-        if len(categories_in_chain) != len(req_q):
-            continue
+            chosen_item = None
+            match_type = "category_cheapest"
 
-        for cat_id, cat_items in categories_in_chain.items():
-            if payload.include_promos:
-                cheapest_item = min(cat_items, key=lambda x: x.effective_price)
-                chosen_price = cheapest_item.effective_price
-            else:
-                cheapest_item = min(cat_items, key=lambda x: x.regular_price)
-                chosen_price = cheapest_item.regular_price
+            if pinned_pid is not None and (
+                pinned_chain is None or pinned_chain == chain_name
+            ):
+                exact_records = products_in_chain.get(pinned_pid)
+                if exact_records:
+                    chosen_item = min(exact_records, key=price_key)
+                    match_type = "exact_product"
 
-            qty = req_q[cat_id]
+            if chosen_item is None:
+                cat_items = categories_in_chain.get(cat_id)
+                if not cat_items:
+                    complete = False
+                    break
+                chosen_item = min(cat_items, key=price_key)
+                match_type = (
+                    "category_vs_specific"
+                    if pinned_pid is not None
+                    else "category_cheapest"
+                )
+
+            chosen_price = (
+                chosen_item.effective_price
+                if payload.include_promos
+                else chosen_item.regular_price
+            )
 
             line_total = float(chosen_price) * qty
-            savings = float(cheapest_item.regular_price - chosen_price) * qty
+            savings = float(chosen_item.regular_price - chosen_price) * qty
 
             total_cost += line_total
             total_savings += savings
@@ -158,16 +195,24 @@ def optimize_basket(db: Session, payload: BasketOptimizeRequest):
             matched_items.append(
                 {
                     "category_id": cat_id,
-                    "product_id": cheapest_item.product_id,
-                    "product_name": cheapest_item.product_name,
+                    "product_id": chosen_item.product_id,
+                    "product_name": chosen_item.product_name,
                     "qty": qty,
-                    "unit_regular_price": float(cheapest_item.regular_price),
-                    "unit_promo_price": float(cheapest_item.promo_price)
-                    if cheapest_item.promo_price
+                    "unit_regular_price": float(chosen_item.regular_price),
+                    "unit_promo_price": float(chosen_item.promo_price)
+                    if chosen_item.promo_price is not None
                     else None,
                     "line_total": round(line_total, 2),
+                    "item_key": req_item.item_key
+                    or (f"p:{pinned_pid}" if pinned_pid is not None else f"c:{cat_id}"),
+                    "match_type": match_type,
+                    "requested_product_id": pinned_pid,
+                    "requested_chain_name": pinned_chain,
                 }
             )
+
+        if not complete:
+            continue
 
         rankings.append(
             {
@@ -177,6 +222,7 @@ def optimize_basket(db: Session, payload: BasketOptimizeRequest):
                 "matched_items": matched_items,
             }
         )
+
     rankings.sort(key=lambda x: x["total_cost"])
 
     return {"ekatte_code": payload.ekatte_code, "rankings": rankings}
@@ -203,9 +249,6 @@ def get_product_history(db: Session, product_id: int, ekatte_code: str):
     if not all_records:
         return None
 
-    # A product can be sold at multiple addresses within one city. Follow the
-    # cheapest location on the latest date, matching the catalog's current
-    # offer, instead of mixing store histories in one chart.
     latest_date = max(record.date for record in all_records)
     latest_record = min(
         (record for record in all_records if record.date == latest_date),
@@ -251,7 +294,7 @@ def get_product_history(db: Session, product_id: int, ekatte_code: str):
         "dates": [str(r.date) for r in records],
         "regular_prices": [float(r.regular_price) for r in records],
         "promo_prices": [
-            float(r.promo_price) if r.promo_price else None for r in records
+            float(r.promo_price) if r.promo_price is not None else None for r in records
         ],
         "fake_discount_warning": fake_discount_warning,
     }

@@ -35,6 +35,9 @@ class ProductPriceResponse(BaseModel):
 class BasketItemRequest(BaseModel):
     category_id: int
     qty: int = Field(default=1, gt=0)
+    product_id: int | None = None
+    chain_name: str | None = None
+    item_key: str | None = None
 
 
 class BasketOptimizeRequest(BaseModel):
@@ -49,8 +52,14 @@ class MatchedBasketItem(BaseModel):
     product_name: str
     qty: int
     unit_regular_price: float
-    unit_promo_price: float | None
+    unit_promo_price: float | None = None
     line_total: float
+    item_key: str | None = None
+    match_type: str = (
+        "category_cheapest"  # exact_product | category_vs_specific | category_cheapest
+    )
+    requested_product_id: int | None = None
+    requested_chain_name: str | None = None
 
 
 class ChainBasketRanking(BaseModel):

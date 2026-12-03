@@ -239,7 +239,7 @@
           </div>
 
           <div class="field compact">
-            <label for="add-input">Добави продукт</label>
+            <label for="add-input">Добави продукт или категория</label>
             <div class="combo" id="add-combo">
               <span class="combo-ic" data-icon="search" data-size="16"></span>
               <input
@@ -251,7 +251,7 @@
                 aria-autocomplete="list"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="Мляко, хляб, сирене, картофи…"
+                placeholder="Мляко, хляб, сирене, сапун…"
               />
               <ul id="add-list" class="combo-list" role="listbox" hidden></ul>
             </div>
@@ -440,6 +440,7 @@
               </div>
               <div id="chain-filter" class="chips chain-filter"></div>
               <div id="excluded-note"></div>
+              <div id="specific-compare-note"></div>
               <div id="store-results"></div>
             </section>
 
@@ -460,7 +461,8 @@
               <div>
                 <h2>Каталог на продуктите</h2>
                 <p id="catalog-subtitle" class="muted">
-                  Сравни цените на различните марки в една продуктова група.
+                  Сравни цените на различните марки и добави конкретен продукт
+                  или цяла категория.
                 </p>
                 <p id="catalog-count" class="muted">Зареждане…</p>
               </div>
@@ -472,8 +474,8 @@
                 <input
                   id="catalog-q"
                   type="search"
-                  placeholder="Търси продукт или марка…"
-                  aria-label="Търси продукт или марка"
+                  placeholder="Търси продукт, марка или магазин…"
+                  aria-label="Търси продукт, марка или магазин"
                   autocomplete="off"
                 />
               </div>
@@ -767,7 +769,76 @@
         <ul id="saved-list" class="saved-list"></ul>
 
         <h3 class="dialog-sub">Готови кошници</h3>
+        <div class="switch-row template-mode-row">
+          <div>
+            <span class="switch-title"
+              >Автоматично избери най-евтиния конкретен продукт</span
+            >
+            <span class="switch-sub" id="template-mode-sub">
+              Изключено: добавя общи категории. Включено: избира най-евтиния
+              конкретен артикул и магазин за всяка категория.
+            </span>
+          </div>
+          <label class="switch" for="template-auto-cheapest">
+            <input type="checkbox" id="template-auto-cheapest" role="switch" />
+            <span class="slider"></span>
+          </label>
+        </div>
         <div id="template-grid" class="template-grid"></div>
+      </div>
+    </dialog>
+
+    <!-- Диалог: избор на конкретен продукт и магазин от категория -->
+    <dialog
+      id="product-picker-dialog"
+      class="dialog"
+      aria-labelledby="picker-title"
+    >
+      <div class="dialog-card">
+        <header class="dialog-head">
+          <div>
+            <h2 id="picker-title">Избери продукт и магазин</h2>
+            <p id="picker-subtitle" class="muted">—</p>
+          </div>
+          <button
+            id="picker-close"
+            class="icon-btn"
+            type="button"
+            aria-label="Затвори"
+          >
+            <span data-icon="x" data-size="18"></span>
+          </button>
+        </header>
+
+        <div id="picker-general-slot"></div>
+
+        <div class="picker-controls">
+          <div class="input-ic">
+            <span data-icon="search" data-size="16"></span>
+            <input
+              id="picker-q"
+              type="search"
+              placeholder="Търси марка или продукт…"
+              aria-label="Търси марка или продукт"
+              autocomplete="off"
+            />
+          </div>
+          <div class="select-wrap">
+            <select id="picker-chain" aria-label="Филтрирай по магазин">
+              <option value="all">Всички магазини</option>
+            </select>
+          </div>
+          <div class="select-wrap">
+            <select id="picker-sort" aria-label="Подреди продуктите">
+              <option value="price-asc">Най-евтините първо</option>
+              <option value="price-desc">Най-скъпите първо</option>
+              <option value="name">По име</option>
+            </select>
+          </div>
+        </div>
+
+        <p id="picker-count" class="muted picker-count"></p>
+        <div id="picker-list" class="picker-list"></div>
       </div>
     </dialog>
 
